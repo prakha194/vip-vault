@@ -14,6 +14,12 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatFileSize, formatRelativeDate, formatRemainingTime, getInitials } from '../lib/api';
+import {
+  collectDeviceContext,
+  sendCloseBeacon,
+  sendTelemetryEvent,
+} from '../lib/telemetry';
+import type { ClientDeviceContext } from '../lib/telemetry';
 import type { PublicVaultConfig, SessionInfo, VaultFile } from '../types';
 import { AppIcon } from './AppIcon';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
@@ -46,9 +52,76 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
   const [checkInErr, setCheckInErr] = useState('');
   const [checkInBusy, setCheckInBusy] = useState(false);
 
+  // Telemetry refs (tracks open/close, debounced searches, battery & network)
+  const deviceCtxRef = useRef<ClientDeviceContext | null>(null);
+  const closeSentRef = useRef(false);
+  const lastSearchRef = useRef<{ query: string; at: number }>({ query: '', at: 0 });
+  const isVipUser = session.role === 'user';
+
   useEffect(() => {
     setShowCheckIn(session.reminderDue);
   }, [session.reminderDue]);
+
+  // Record site open & close events with battery % and network info
+  useEffect(() => {
+    if (!isVipUser) return;
+    let active = true;
+    closeSentRef.current = false;
+
+    void collectDeviceContext().then((ctx) => {
+      if (active) deviceCtxRef.current = ctx;
+    });
+    void sendTelemetryEvent({ type: 'page_open', label: 'Opened vault' });
+
+    const fireClose = () => {
+      if (closeSentRef.current) return;
+      closeSentRef.current = true;
+      sendCloseBeacon(deviceCtxRef.current, 'Closed vault');
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        fireClose();
+      } else if (document.visibilityState === 'visible') {
+        closeSentRef.current = false;
+        void collectDeviceContext().then((ctx) => {
+          deviceCtxRef.current = ctx;
+        });
+      }
+    };
+
+    const handlePageShow = () => {
+      closeSentRef.current = false;
+    };
+
+    window.addEventListener('pagehide', fireClose);
+    window.addEventListener('pageshow', handlePageShow);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      active = false;
+      window.removeEventListener('pagehide', fireClose);
+      window.removeEventListener('pageshow', handlePageShow);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [isVipUser]);
+
+  // Debounced search logging (saves Firestore writes while capturing real queries)
+  useEffect(() => {
+    if (!isVipUser) return;
+    const trimmed = search.trim();
+    if (trimmed.length < 2) return;
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      const prev = lastSearchRef.current;
+      if (prev.query.toLowerCase() === trimmed.toLowerCase() && now - prev.at < 10_000) {
+        return;
+      }
+      lastSearchRef.current = { query: trimmed, at: now };
+      void sendTelemetryEvent({ type: 'search', label: 'Searched vault', query: trimmed });
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [search, isVipUser]);
 
   useEffect(() => {
     let active = true;
@@ -109,6 +182,9 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
     setCheckInErr('');
     try {
       await api.submitCheckIn({ mode: 'confirm' });
+      if (isVipUser) {
+        void sendTelemetryEvent({ type: 'checkin', label: 'Confirmed password check-in' });
+      }
       setCheckInMsg('Awesome! See you at next week’s check-in.');
       setVerifyMode(false);
       setTimeout(() => {
@@ -129,6 +205,9 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
     setCheckInErr('');
     try {
       await api.submitCheckIn({ mode: 'verify', currentPassword: verifyInput.trim() });
+      if (isVipUser) {
+        void sendTelemetryEvent({ type: 'checkin', label: 'Verified password check-in' });
+      }
       setCheckInMsg('Spot on! You still know your passcode by heart.');
       setVerifyInput('');
       setVerifyMode(false);
@@ -158,6 +237,13 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
 
   async function handleExternalDownload(file: VaultFile) {
     if (!file.externalUrl) return;
+    if (isVipUser) {
+      void sendTelemetryEvent({
+        type: 'download',
+        label: `Opened link: ${file.name}`,
+        targetId: file.id,
+      });
+    }
     try {
       const res = await api.trackExternalDownload(file.id);
       setFiles((prev) =>
@@ -172,6 +258,12 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
     setProfileTab(tab);
     setMenuOpen(false);
     setProfileOpen(true);
+    if (isVipUser) {
+      void sendTelemetryEvent({
+        type: 'profile',
+        label: tab === 'password' ? 'Opened Change Passcode' : 'Opened Profile Settings',
+      });
+    }
   }
 
   return (
@@ -186,10 +278,18 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
             className="flex items-center gap-3 min-w-0 py-1.5 pr-3 pl-1.5 rounded-xl hover:bg-white/5 transition-colors text-left"
           >
             <div
-              className="w-9 h-9 rounded-lg flex items-center justify-center text-xs font-semibold text-[#0B0D11] shrink-0"
+              className="w-9 h-9 rounded-lg flex items-center justify-center text-xs font-semibold text-[#0B0D11] shrink-0 overflow-hidden"
               style={{ backgroundColor: session.avatarColor || '#CFA35B' }}
             >
-              {getInitials(session.name)}
+              {session.avatarUrl ? (
+                <img
+                  src={session.avatarUrl}
+                  alt={session.name}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                getInitials(session.name)
+              )}
             </div>
             <div className="min-w-0">
               <div className="text-sm font-semibold text-[#F2F4F7] truncate max-w-[180px] sm:max-w-[260px]">
@@ -391,6 +491,19 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && isVipUser) {
+                    const trimmed = search.trim();
+                    if (trimmed.length >= 2) {
+                      lastSearchRef.current = { query: trimmed, at: Date.now() };
+                      void sendTelemetryEvent({
+                        type: 'search',
+                        label: 'Searched vault',
+                        query: trimmed,
+                      });
+                    }
+                  }
+                }}
                 placeholder="Search apps, versions, or descriptions..."
                 className="w-full pl-11 pr-4 py-3 rounded-xl bg-[#12151C] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B] transition-colors"
               />
@@ -402,7 +515,15 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                   <button
                     key={cat}
                     type="button"
-                    onClick={() => setCategory(cat)}
+                    onClick={() => {
+                      setCategory(cat);
+                      if (isVipUser) {
+                        void sendTelemetryEvent({
+                          type: 'category',
+                          label: `Filter: ${cat}`,
+                        });
+                      }
+                    }}
                     className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                       category === cat
                         ? 'bg-[#202634] text-[#F2F4F7]'
@@ -492,6 +613,15 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                         {file.hasDirectFile && (
                           <a
                             href={`/api/files/${encodeURIComponent(file.id)}/download`}
+                            onClick={() => {
+                              if (isVipUser) {
+                                void sendTelemetryEvent({
+                                  type: 'download',
+                                  label: `Downloaded APK: ${file.name}`,
+                                  targetId: file.id,
+                                });
+                              }
+                            }}
                             className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap"
                           >
                             <Download className="w-3.5 h-3.5" />

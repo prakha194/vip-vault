@@ -1,8 +1,10 @@
 import type {
   AdminDashboardData,
+  AvatarItem,
   FileAccessMode,
   PublicVaultConfig,
   SessionInfo,
+  UserMetricsResponse,
   VaultFile,
   VaultSettings,
 } from '../types';
@@ -72,6 +74,10 @@ export const api = {
     return requestJson('/api/vault/files');
   },
 
+  getAvatars(): Promise<{ avatars: AvatarItem[] }> {
+    return requestJson('/api/avatars');
+  },
+
   trackExternalDownload(fileId: string): Promise<{ ok: boolean; downloadCount: number }> {
     return requestJson(`/api/files/${encodeURIComponent(fileId)}/track-external`, {
       method: 'POST',
@@ -82,6 +88,7 @@ export const api = {
     name: string;
     greetingNote?: string;
     avatarColor?: string;
+    avatarUrl?: string;
   }): Promise<{ ok: boolean }> {
     return requestJson('/api/profile', {
       method: 'PUT',
@@ -114,6 +121,16 @@ export const api = {
     return requestJson('/api/admin/dashboard');
   },
 
+  getUserMetrics(userId: string): Promise<UserMetricsResponse> {
+    return requestJson(`/api/admin/users/${encodeURIComponent(userId)}/metrics`);
+  },
+
+  clearUserMetrics(userId: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/admin/users/${encodeURIComponent(userId)}/metrics`, {
+      method: 'DELETE',
+    });
+  },
+
   updateSettings(settings: VaultSettings): Promise<{ ok: boolean; settings: VaultSettings }> {
     return requestJson('/api/admin/settings', {
       method: 'PUT',
@@ -129,6 +146,7 @@ export const api = {
     greetingNote?: string;
     passcode: string;
     avatarColor?: string;
+    avatarUrl?: string;
   }): Promise<{ ok: boolean }> {
     return requestJson('/api/admin/users', {
       method: 'POST',
@@ -146,6 +164,7 @@ export const api = {
       greetingNote: string;
       passcode: string;
       avatarColor: string;
+      avatarUrl: string;
       status: 'active' | 'suspended';
     }>
   ): Promise<{ ok: boolean }> {
@@ -216,6 +235,43 @@ export const api = {
 
   deleteFile(id: string): Promise<{ ok: boolean }> {
     return requestJson(`/api/admin/files/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // Profile picture / avatar library endpoints
+  createAvatar(payload: { label: string; imageUrl: string }): Promise<{ ok: boolean; avatar: AvatarItem }> {
+    return requestJson('/api/admin/avatars', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateAvatarAccess(
+    id: string,
+    payload: {
+      accessMode?: FileAccessMode;
+      userId?: string;
+      visible?: boolean;
+      hiddenFromUserIds?: string[];
+      allowedUserIds?: string[];
+    }
+  ): Promise<{ ok: boolean; avatar: AvatarItem }> {
+    return requestJson(`/api/admin/avatars/${encodeURIComponent(id)}/access`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  assignAvatarToUser(avatarId: string, userId: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/admin/avatars/${encodeURIComponent(avatarId)}/assign`, {
+      method: 'POST',
+      body: JSON.stringify({ userId }),
+    });
+  },
+
+  deleteAvatar(id: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/admin/avatars/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
   },

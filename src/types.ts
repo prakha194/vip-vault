@@ -15,6 +15,18 @@ export interface PublicVaultConfig {
   adminLocked: boolean;
 }
 
+export interface DeviceSnapshot {
+  batteryPercent: number | null;
+  batteryCharging: boolean | null;
+  networkType: string;
+  effectiveType: string;
+  downlinkMbps: number | null;
+  rttMs: number | null;
+  saveData: boolean | null;
+  userAgentLabel: string;
+  locationLabel?: string;
+}
+
 export interface SessionInfo {
   role: 'admin' | 'user';
   userId: string;
@@ -22,6 +34,7 @@ export interface SessionInfo {
   username?: string;
   email?: string;
   picture?: string;
+  avatarUrl?: string;
   avatarColor?: string;
   greetingNote?: string;
   sessionExpiresAt: string;
@@ -41,6 +54,7 @@ export interface VipUser {
   note: string;
   greetingNote: string;
   avatarColor: string;
+  avatarUrl: string;
   status: 'active' | 'suspended';
   createdAt: string;
   passwordUpdatedAt: string;
@@ -48,6 +62,17 @@ export interface VipUser {
   lastReminderAt: string | null;
   totalDownloads: number;
   activeSessionCount: number;
+  // Lightweight metrics summary shown under each user row
+  lastOnlineAt: string | null;
+  lastClosedAt: string | null;
+  isOnline: boolean;
+  lastBatteryPercent: number | null;
+  lastBatteryCharging: boolean | null;
+  lastNetworkLabel: string;
+  lastLocationLabel: string;
+  searchCount: number;
+  clickCount: number;
+  recentSearches: string[];
 }
 
 export type FileAccessMode = 'all_except' | 'only_selected';
@@ -69,6 +94,60 @@ export interface VaultFile {
   downloadCount: number;
   publishedAt: string;
   updatedAt: string;
+}
+
+export interface AvatarItem {
+  id: string;
+  label: string;
+  imageUrl: string;
+  accessMode: FileAccessMode;
+  hiddenFromUserIds: string[];
+  allowedUserIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TelemetryEventType =
+  | 'page_open'
+  | 'page_close'
+  | 'search'
+  | 'click'
+  | 'download'
+  | 'category'
+  | 'profile'
+  | 'checkin';
+
+export interface UserTelemetryEvent {
+  id: string;
+  userId: string;
+  userName: string;
+  type: TelemetryEventType;
+  label: string;
+  query?: string;
+  targetId?: string;
+  batteryPercent: number | null;
+  batteryCharging: boolean | null;
+  networkType: string;
+  effectiveType: string;
+  downlinkMbps: number | null;
+  rttMs: number | null;
+  locationLabel: string;
+  userAgentLabel: string;
+  createdAt: string;
+}
+
+export interface UserMetricsResponse {
+  user: VipUser;
+  events: UserTelemetryEvent[];
+  summary: {
+    totalEvents: number;
+    totalSearches: number;
+    totalClicks: number;
+    totalOpens: number;
+    totalCloses: number;
+    topSearches: { query: string; count: number; lastAt: string }[];
+    topClicks: { label: string; count: number; lastAt: string; type: TelemetryEventType }[];
+  };
 }
 
 export interface SignupRequest {
@@ -114,6 +193,7 @@ export interface AdminDashboardData {
   };
   users: VipUser[];
   files: VaultFile[];
+  avatars: AvatarItem[];
   signupRequests: SignupRequest[];
   sessions: ActiveSessionRecord[];
   activityLogs: ActivityLog[];

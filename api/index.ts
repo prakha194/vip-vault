@@ -100,9 +100,12 @@ const COL_FILES = 'vaultFiles';
 const COL_SIGNUPS = 'vaultSignupRequests';
 const COL_SESSIONS = 'vaultSessions';
 const COL_ACTIVITY = 'vaultActivity';
+const COL_AVATARS = 'vaultAvatars';
+const COL_TELEMETRY = 'telemetry'; // Subcollection under vaultUsers/{userId}/telemetry (no composite index needed)
 
 const SESSION_COOKIE = 'kv_session';
 const DAY_MS = 24 * 60 * 60 * 1000;
+const ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const MAX_INLINE_ICON_BYTES = 400 * 1024; // 400 KB fits safely inside a 1 MB Firestore doc
 const MAX_INLINE_ICON_DATA_URL_LEN = 580_000;
 const AVATAR_COLORS = ['#CFA35B', '#5B8FB9', '#6B9E78', '#A67C6D', '#8C7BAE', '#5A9B9B'];
@@ -146,6 +149,7 @@ interface UserRecord {
   note: string;
   greetingNote: string;
   avatarColor: string;
+  avatarUrl?: string;
   status: 'active' | 'suspended';
   passwordHash: string;
   passwordSalt: string;
@@ -155,6 +159,16 @@ interface UserRecord {
   lastReminderAt: string | null;
   reminderSnoozedUntil: string | null;
   totalDownloads: number;
+  // Lightweight metrics summary cached on user doc to keep dashboard reads low
+  lastOnlineAt?: string | null;
+  lastClosedAt?: string | null;
+  lastBatteryPercent?: number | null;
+  lastBatteryCharging?: boolean | null;
+  lastNetworkLabel?: string;
+  lastLocationLabel?: string;
+  searchCount?: number;
+  clickCount?: number;
+  recentSearches?: string[];
 }
 
 interface FileRecord {
@@ -175,6 +189,46 @@ interface FileRecord {
   downloadCount: number;
   publishedAt: string;
   updatedAt: string;
+}
+
+interface AvatarRecord {
+  id: string;
+  label: string;
+  imageUrl: string;
+  accessMode: 'all_except' | 'only_selected';
+  hiddenFromUserIds: string[];
+  allowedUserIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+type TelemetryEventType =
+  | 'page_open'
+  | 'page_close'
+  | 'search'
+  | 'click'
+  | 'download'
+  | 'category'
+  | 'profile'
+  | 'checkin';
+
+interface TelemetryRecord {
+  id: string;
+  userId: string;
+  userName: string;
+  type: TelemetryEventType;
+  label: string;
+  query?: string;
+  targetId?: string;
+  batteryPercent: number | null;
+  batteryCharging: boolean | null;
+  networkType: string;
+  effectiveType: string;
+  downlinkMbps: number | null;
+  rttMs: number | null;
+  locationLabel: string;
+  userAgentLabel: string;
+  createdAt: string;
 }
 
 interface SignupRequestRecord {
@@ -213,6 +267,8 @@ interface VaultStore {
   settings: SettingsRecord;
   users: UserRecord[];
   files: FileRecord[];
+  avatars: AvatarRecord[];
+  telemetry: TelemetryRecord[];
   signupRequests: SignupRequestRecord[];
   sessions: SessionRecord[];
   activityLogs: ActivityRecord[];
@@ -237,6 +293,8 @@ function createInitialStore(): VaultStore {
     settings: defaultSettings(),
     users: [],
     files: [],
+    avatars: [],
+    telemetry: [],
     signupRequests: [],
     sessions: [],
     activityLogs: [
@@ -262,6 +320,8 @@ function loadLocalStore(): VaultStore {
         settings: { ...fallback.settings, ...(parsed.settings || {}) },
         users: Array.isArray(parsed.users) ? parsed.users : [],
         files: Array.isArray(parsed.files) ? parsed.files : [],
+        avatars: Array.isArray(parsed.avatars) ? parsed.avatars : [],
+        telemetry: Array.isArray(parsed.telemetry) ? parsed.telemetry : [],
         signupRequests: Array.isArray(parsed.signupRequests) ? parsed.signupRequests : [],
         sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
         activityLogs: Array.isArray(parsed.activityLogs) ? parsed.activityLogs : [],
@@ -566,6 +626,102 @@ async function incrementDownloadCounters(file: FileRecord, user?: UserRecord): P
   return nextCount;
 }
 
+async function listAvatars(): Promise<AvatarRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_AVATARS).get();
+    return snap.docs
+      .map((d) => d.data() as AvatarRecord)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+  return localStore!.avatars;
+}
+
+async function getAvatarById(id: string): Promise<AvatarRecord | null> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_AVATARS).doc(id).get();
+    return snap.exists ? (snap.data() as AvatarRecord) : null;
+  }
+  return localStore!.avatars.find((a) => a.id === id) || null;
+}
+
+async function saveAvatar(avatar: AvatarRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_AVATARS).doc(avatar.id).set(avatar);
+    return;
+  }
+  const idx = localStore!.avatars.findIndex((a) => a.id === avatar.id);
+  if (idx === -1) localStore!.avatars.unshift(avatar);
+  else localStore!.avatars[idx] = avatar;
+  saveLocalStore(localStore!);
+}
+
+async function removeAvatar(id: string): Promise<AvatarRecord | null> {
+  if (firestoreDb) {
+    const ref = firestoreDb.collection(COL_AVATARS).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return null;
+    const removed = snap.data() as AvatarRecord;
+    await ref.delete();
+    return removed;
+  }
+  const idx = localStore!.avatars.findIndex((a) => a.id === id);
+  if (idx === -1) return null;
+  const [removed] = localStore!.avatars.splice(idx, 1);
+  saveLocalStore(localStore!);
+  return removed;
+}
+
+async function addTelemetryEvent(entry: TelemetryRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb
+      .collection(COL_USERS)
+      .doc(entry.userId)
+      .collection(COL_TELEMETRY)
+      .doc(entry.id)
+      .set(entry);
+    return;
+  }
+  localStore!.telemetry.unshift(entry);
+  if (localStore!.telemetry.length > 1000) {
+    localStore!.telemetry = localStore!.telemetry.slice(0, 1000);
+  }
+  saveLocalStore(localStore!);
+}
+
+async function listTelemetryForUser(userId: string, limit = 150): Promise<TelemetryRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb
+      .collection(COL_USERS)
+      .doc(userId)
+      .collection(COL_TELEMETRY)
+      .orderBy('createdAt', 'desc')
+      .limit(limit)
+      .get();
+    return snap.docs.map((d) => d.data() as TelemetryRecord);
+  }
+  return localStore!.telemetry.filter((e) => e.userId === userId).slice(0, limit);
+}
+
+async function clearTelemetryForUser(userId: string): Promise<void> {
+  if (firestoreDb) {
+    const colRef = firestoreDb.collection(COL_USERS).doc(userId).collection(COL_TELEMETRY);
+    // Delete in batches of up to 400 docs
+    while (true) {
+      const snap = await colRef.limit(400).get();
+      if (snap.empty) break;
+      const batch = firestoreDb.batch();
+      for (const doc of snap.docs) {
+        batch.delete(doc.ref);
+      }
+      await batch.commit();
+      if (snap.size < 400) break;
+    }
+    return;
+  }
+  localStore!.telemetry = localStore!.telemetry.filter((e) => e.userId !== userId);
+  saveLocalStore(localStore!);
+}
+
 // ======================== CRYPTO & HELPERS ========================
 
 function hashPassword(password: string, existingSalt?: string): { hash: string; salt: string } {
@@ -611,6 +767,57 @@ function isSafeIconUrl(raw: string): boolean {
     return trimmed.length <= MAX_INLINE_ICON_DATA_URL_LEN;
   }
   return isSafeHttpUrl(trimmed);
+}
+
+function isSafeAvatarUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed.length <= MAX_INLINE_ICON_DATA_URL_LEN;
+  }
+  return isSafeHttpUrl(trimmed);
+}
+
+function formatNetworkLabel(
+  networkType: string,
+  effectiveType: string,
+  downlinkMbps: number | null
+): string {
+  const typeClean = networkType.trim();
+  const effClean = effectiveType.trim().toUpperCase();
+  const parts: string[] = [];
+  if (typeClean && typeClean !== 'unknown') {
+    parts.push(typeClean.charAt(0).toUpperCase() + typeClean.slice(1));
+  }
+  if (effClean && effClean !== 'UNKNOWN') {
+    parts.push(effClean);
+  }
+  let base = parts.join(' · ');
+  if (!base) return 'Unavailable';
+  if (typeof downlinkMbps === 'number' && downlinkMbps > 0) {
+    base = `${base} (${downlinkMbps} Mbps)`;
+  }
+  return base;
+}
+
+function getVercelLocationLabel(req: Request): string {
+  const rawCity = req.headers['x-vercel-ip-city'];
+  const rawRegion = req.headers['x-vercel-ip-country-region'];
+  const rawCountry = req.headers['x-vercel-ip-country'];
+  const decode = (v: string | string[] | undefined): string => {
+    if (!v) return '';
+    const s = Array.isArray(v) ? v[0] : v;
+    try {
+      return decodeURIComponent(s).trim();
+    } catch {
+      return s.trim();
+    }
+  };
+  const city = decode(rawCity);
+  const region = decode(rawRegion);
+  const country = decode(rawCountry);
+  const parts = [city, region, country].filter(Boolean);
+  return parts.join(', ').slice(0, 100);
 }
 
 function sanitizeDownloadFilename(name: string): string {
@@ -821,6 +1028,26 @@ function canUserAccessFile(file: FileRecord, userId: string): boolean {
   return !file.hiddenFromUserIds.includes(userId);
 }
 
+function canUserAccessAvatar(avatar: AvatarRecord, userId: string): boolean {
+  if (avatar.accessMode === 'only_selected') {
+    return avatar.allowedUserIds.includes(userId);
+  }
+  return !avatar.hiddenFromUserIds.includes(userId);
+}
+
+function serializeAvatar(avatar: AvatarRecord) {
+  return {
+    id: avatar.id,
+    label: avatar.label,
+    imageUrl: avatar.imageUrl,
+    accessMode: avatar.accessMode,
+    hiddenFromUserIds: avatar.hiddenFromUserIds,
+    allowedUserIds: avatar.allowedUserIds,
+    createdAt: avatar.createdAt,
+    updatedAt: avatar.updatedAt,
+  };
+}
+
 function serializeFile(file: FileRecord) {
   return {
     id: file.id,
@@ -842,6 +1069,18 @@ function serializeFile(file: FileRecord) {
   };
 }
 
+function computeIsUserOnline(user: UserRecord): boolean {
+  if (!user.lastOnlineAt) return false;
+  const openMs = new Date(user.lastOnlineAt).getTime();
+  if (!Number.isFinite(openMs)) return false;
+  if (Date.now() - openMs > ONLINE_WINDOW_MS) return false;
+  if (user.lastClosedAt) {
+    const closeMs = new Date(user.lastClosedAt).getTime();
+    if (Number.isFinite(closeMs) && closeMs >= openMs) return false;
+  }
+  return true;
+}
+
 function serializeUserForAdmin(user: UserRecord, activeSessions: SessionRecord[]) {
   const activeSessionCount = activeSessions.filter(
     (s) => s.role === 'user' && s.userId === user.id
@@ -854,6 +1093,7 @@ function serializeUserForAdmin(user: UserRecord, activeSessions: SessionRecord[]
     note: user.note,
     greetingNote: user.greetingNote,
     avatarColor: user.avatarColor,
+    avatarUrl: user.avatarUrl || '',
     status: user.status,
     createdAt: user.createdAt,
     passwordUpdatedAt: user.passwordUpdatedAt,
@@ -861,13 +1101,24 @@ function serializeUserForAdmin(user: UserRecord, activeSessions: SessionRecord[]
     lastReminderAt: user.lastReminderAt,
     totalDownloads: user.totalDownloads,
     activeSessionCount,
+    lastOnlineAt: user.lastOnlineAt || null,
+    lastClosedAt: user.lastClosedAt || null,
+    isOnline: computeIsUserOnline(user),
+    lastBatteryPercent: user.lastBatteryPercent ?? null,
+    lastBatteryCharging: user.lastBatteryCharging ?? null,
+    lastNetworkLabel: user.lastNetworkLabel || '',
+    lastLocationLabel: user.lastLocationLabel || '',
+    searchCount: user.searchCount || 0,
+    clickCount: user.clickCount || 0,
+    recentSearches: Array.isArray(user.recentSearches) ? user.recentSearches.slice(0, 5) : [],
   };
 }
 
 async function buildAdminDashboard(meta: MetaState) {
-  const [users, files, signupRequests, allSessions, activityLogs] = await Promise.all([
+  const [users, files, avatars, signupRequests, allSessions, activityLogs] = await Promise.all([
     listUsers(),
     listFiles(),
+    listAvatars(),
     listSignupRequests(),
     listSessions(),
     listActivityLogs(80),
@@ -910,6 +1161,7 @@ async function buildAdminDashboard(meta: MetaState) {
       : null,
     users: users.map((u) => serializeUserForAdmin(u, activeSessions)),
     files: files.map(serializeFile),
+    avatars: avatars.map(serializeAvatar),
     signupRequests,
     sessions,
     activityLogs,
@@ -1195,6 +1447,7 @@ app.get(
           name: user.name,
           username: user.username,
           avatarColor: user.avatarColor,
+          avatarUrl: user.avatarUrl || '',
           greetingNote: user.greetingNote,
           sessionStartedAt: session.createdAt,
           sessionExpiresAt: session.expiresAt,
@@ -1437,6 +1690,139 @@ app.get(
   })
 );
 
+// Visible profile pictures for the signed-in user (or all for admin)
+app.get(
+  '/api/avatars',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    const allAvatars = await listAvatars();
+    const avatars =
+      session.role === 'admin'
+        ? allAvatars.map(serializeAvatar)
+        : allAvatars
+            .filter((avatar) => user && canUserAccessAvatar(avatar, user.id))
+            .map(serializeAvatar);
+    res.json({ avatars });
+  })
+);
+
+const ALLOWED_TELEMETRY_TYPES = new Set<TelemetryEventType>([
+  'page_open',
+  'page_close',
+  'search',
+  'click',
+  'download',
+  'category',
+  'profile',
+  'checkin',
+]);
+
+// Track VIP user telemetry (searches, site open/close, clicks, battery %, network info)
+app.post(
+  '/api/telemetry',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    // Focus metrics on VIP users; return ok silently for admin browsing
+    if (session.role !== 'user' || !user) {
+      res.json({ ok: true, skipped: true });
+      return;
+    }
+
+    const body = req.body || {};
+    const rawType = typeof body.type === 'string' ? body.type.trim() : '';
+    if (!ALLOWED_TELEMETRY_TYPES.has(rawType as TelemetryEventType)) {
+      res.status(400).json({ error: 'Invalid telemetry event type.' });
+      return;
+    }
+    const type = rawType as TelemetryEventType;
+    const label =
+      typeof body.label === 'string' && body.label.trim()
+        ? body.label.trim().slice(0, 140)
+        : type;
+    const query =
+      typeof body.query === 'string' && body.query.trim()
+        ? body.query.trim().slice(0, 120)
+        : '';
+    const targetId =
+      typeof body.targetId === 'string' && body.targetId.trim()
+        ? body.targetId.trim().slice(0, 80)
+        : '';
+
+    const rawBat = body.batteryPercent;
+    const batteryPercent =
+      typeof rawBat === 'number' && Number.isFinite(rawBat)
+        ? Math.round(Math.max(0, Math.min(100, rawBat)))
+        : null;
+    const batteryCharging =
+      typeof body.batteryCharging === 'boolean' ? body.batteryCharging : null;
+    const networkType = typeof body.networkType === 'string' ? body.networkType.trim().slice(0, 30) : '';
+    const effectiveType =
+      typeof body.effectiveType === 'string' ? body.effectiveType.trim().slice(0, 20) : '';
+    const downlinkMbps =
+      typeof body.downlinkMbps === 'number' && Number.isFinite(body.downlinkMbps)
+        ? Math.round(Math.max(0, body.downlinkMbps) * 10) / 10
+        : null;
+    const rttMs =
+      typeof body.rttMs === 'number' && Number.isFinite(body.rttMs)
+        ? Math.round(Math.max(0, body.rttMs))
+        : null;
+
+    const locationLabel = getVercelLocationLabel(req);
+    const userAgentLabel = parseUserAgentLabel(req.headers['user-agent']);
+    const nowIso = new Date().toISOString();
+
+    const record: TelemetryRecord = {
+      id: `${Date.now().toString(36)}-${crypto.randomBytes(5).toString('hex')}`,
+      userId: user.id,
+      userName: user.name,
+      type,
+      label,
+      ...(query ? { query } : {}),
+      ...(targetId ? { targetId } : {}),
+      batteryPercent,
+      batteryCharging,
+      networkType,
+      effectiveType,
+      downlinkMbps,
+      rttMs,
+      locationLabel,
+      userAgentLabel,
+      createdAt: nowIso,
+    };
+
+    // Update lightweight summary on the user doc so dashboard renders with zero extra collection scans
+    if (type === 'page_close') {
+      user.lastClosedAt = nowIso;
+    } else {
+      user.lastOnlineAt = nowIso;
+    }
+    if (batteryPercent !== null) {
+      user.lastBatteryPercent = batteryPercent;
+      user.lastBatteryCharging = batteryCharging;
+    }
+    const netLabel = formatNetworkLabel(networkType, effectiveType, downlinkMbps);
+    if (netLabel !== 'Unavailable') {
+      user.lastNetworkLabel = netLabel;
+    }
+    if (locationLabel) {
+      user.lastLocationLabel = locationLabel;
+    }
+    if (type === 'search' && query) {
+      user.searchCount = (user.searchCount || 0) + 1;
+      const existing = Array.isArray(user.recentSearches) ? user.recentSearches : [];
+      const deduped = [query, ...existing.filter((q) => q.toLowerCase() !== query.toLowerCase())];
+      user.recentSearches = deduped.slice(0, 5);
+    } else if (type === 'click' || type === 'download' || type === 'category') {
+      user.clickCount = (user.clickCount || 0) + 1;
+    }
+
+    await Promise.all([addTelemetryEvent(record), saveUser(user)]);
+    res.json({ ok: true });
+  })
+);
+
 // Authenticated direct APK download (local dev disk only)
 app.get(
   '/api/files/:id/download',
@@ -1525,8 +1911,25 @@ app.put(
       user.name = name;
       if (greetingNote.length <= 160) user.greetingNote = greetingNote;
       if (/^#[0-9a-fA-F]{6}$/.test(avatarColor)) user.avatarColor = avatarColor;
+      if (typeof req.body?.avatarUrl === 'string') {
+        const nextAvatarUrl = req.body.avatarUrl.trim();
+        if (!nextAvatarUrl) {
+          user.avatarUrl = '';
+        } else if (!isSafeAvatarUrl(nextAvatarUrl)) {
+          res.status(400).json({ error: 'Avatar image must be a valid PNG/JPG/WebP image or https:// URL.' });
+          return;
+        } else {
+          user.avatarUrl = nextAvatarUrl;
+        }
+      }
       await Promise.all([saveUser(user), addActivity('user', user.name, 'Updated personal profile settings.')]);
-      res.json({ ok: true, name: user.name, greetingNote: user.greetingNote, avatarColor: user.avatarColor });
+      res.json({
+        ok: true,
+        name: user.name,
+        greetingNote: user.greetingNote,
+        avatarColor: user.avatarColor,
+        avatarUrl: user.avatarUrl || '',
+      });
       return;
     }
 
@@ -1756,6 +2159,9 @@ app.post(
       typeof req.body?.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(req.body.avatarColor)
         ? req.body.avatarColor
         : AVATAR_COLORS[users.length % AVATAR_COLORS.length];
+    const avatarUrlRaw =
+      typeof req.body?.avatarUrl === 'string' ? req.body.avatarUrl.trim() : '';
+    const avatarUrl = avatarUrlRaw && isSafeAvatarUrl(avatarUrlRaw) ? avatarUrlRaw : '';
 
     const nowIso = new Date().toISOString();
     const { hash, salt } = hashPassword(passcode);
@@ -1770,6 +2176,7 @@ app.post(
       note: note.slice(0, 300),
       greetingNote: greetingNote.slice(0, 160),
       avatarColor,
+      avatarUrl,
       status: 'active',
       passwordHash: hash,
       passwordSalt: salt,
@@ -1779,6 +2186,15 @@ app.post(
       lastReminderAt: nowIso,
       reminderSnoozedUntil: null,
       totalDownloads: 0,
+      lastOnlineAt: null,
+      lastClosedAt: null,
+      lastBatteryPercent: null,
+      lastBatteryCharging: null,
+      lastNetworkLabel: '',
+      lastLocationLabel: '',
+      searchCount: 0,
+      clickCount: 0,
+      recentSearches: [],
     };
 
     await Promise.all([
@@ -1819,6 +2235,17 @@ app.put(
     }
     if (typeof body.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.avatarColor)) {
       user.avatarColor = body.avatarColor;
+    }
+    if (typeof body.avatarUrl === 'string') {
+      const nextUrl = body.avatarUrl.trim();
+      if (!nextUrl) {
+        user.avatarUrl = '';
+      } else if (isSafeAvatarUrl(nextUrl)) {
+        user.avatarUrl = nextUrl;
+      } else {
+        res.status(400).json({ error: 'Avatar URL must be a valid image data URL or https:// URL.' });
+        return;
+      }
     }
     if (body.status === 'active' || body.status === 'suspended') {
       user.status = body.status;
@@ -1865,19 +2292,277 @@ app.delete(
       return;
     }
 
-    await deleteSessionsMatching((s) => s.role === 'user' && s.userId === removed.id);
-    const files = await listFiles();
+    const [files, avatars] = await Promise.all([
+      listFiles(),
+      listAvatars(),
+      deleteSessionsMatching((s) => s.role === 'user' && s.userId === removed.id),
+      clearTelemetryForUser(removed.id).catch(() => {}),
+    ]);
     const affectedFiles = files.filter(
       (f) => f.hiddenFromUserIds.includes(removed.id) || f.allowedUserIds.includes(removed.id)
     );
-    await Promise.all(
-      affectedFiles.map((f) => {
+    const affectedAvatars = avatars.filter(
+      (a) => a.hiddenFromUserIds.includes(removed.id) || a.allowedUserIds.includes(removed.id)
+    );
+    await Promise.all([
+      ...affectedFiles.map((f) => {
         f.hiddenFromUserIds = f.hiddenFromUserIds.filter((id) => id !== removed.id);
         f.allowedUserIds = f.allowedUserIds.filter((id) => id !== removed.id);
         return saveFile(f);
-      })
-    );
+      }),
+      ...affectedAvatars.map((a) => {
+        a.hiddenFromUserIds = a.hiddenFromUserIds.filter((id) => id !== removed.id);
+        a.allowedUserIds = a.allowedUserIds.filter((id) => id !== removed.id);
+        return saveAvatar(a);
+      }),
+    ]);
     await addActivity('user', meta.admin?.name || 'Admin', `Deleted VIP user "${removed.name}".`);
+    res.json({ ok: true });
+  })
+);
+
+// Per-user metrics & activity timeline
+app.get(
+  '/api/admin/users/:id/metrics',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const user = await getUserById(req.params.id);
+    if (!user) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    const [events, allSessions] = await Promise.all([
+      listTelemetryForUser(user.id, 150),
+      listSessions(),
+    ]);
+    const now = Date.now();
+    const activeSessions = allSessions.filter((s) => new Date(s.expiresAt).getTime() > now);
+
+    const searchMap = new Map<string, { query: string; count: number; lastAt: string }>();
+    const clickMap = new Map<
+      string,
+      { label: string; count: number; lastAt: string; type: TelemetryEventType }
+    >();
+    let totalSearches = 0;
+    let totalClicks = 0;
+    let totalOpens = 0;
+    let totalCloses = 0;
+
+    for (const ev of events) {
+      if (ev.type === 'search' && ev.query) {
+        totalSearches += 1;
+        const key = ev.query.toLowerCase();
+        const prev = searchMap.get(key);
+        if (prev) {
+          prev.count += 1;
+          if (ev.createdAt > prev.lastAt) prev.lastAt = ev.createdAt;
+        } else {
+          searchMap.set(key, { query: ev.query, count: 1, lastAt: ev.createdAt });
+        }
+      } else if (ev.type === 'click' || ev.type === 'download' || ev.type === 'category') {
+        totalClicks += 1;
+        const key = `${ev.type}:${ev.label.toLowerCase()}`;
+        const prev = clickMap.get(key);
+        if (prev) {
+          prev.count += 1;
+          if (ev.createdAt > prev.lastAt) prev.lastAt = ev.createdAt;
+        } else {
+          clickMap.set(key, { label: ev.label, count: 1, lastAt: ev.createdAt, type: ev.type });
+        }
+      } else if (ev.type === 'page_open') {
+        totalOpens += 1;
+      } else if (ev.type === 'page_close') {
+        totalCloses += 1;
+      }
+    }
+
+    const topSearches = [...searchMap.values()].sort(
+      (a, b) => b.count - a.count || b.lastAt.localeCompare(a.lastAt)
+    );
+    const topClicks = [...clickMap.values()].sort(
+      (a, b) => b.count - a.count || b.lastAt.localeCompare(a.lastAt)
+    );
+
+    res.json({
+      user: serializeUserForAdmin(user, activeSessions),
+      events,
+      summary: {
+        totalEvents: events.length,
+        totalSearches,
+        totalClicks,
+        totalOpens,
+        totalCloses,
+        topSearches: topSearches.slice(0, 30),
+        topClicks: topClicks.slice(0, 30),
+      },
+    });
+  })
+);
+
+app.delete(
+  '/api/admin/users/:id/metrics',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const user = await getUserById(req.params.id);
+    if (!user) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    await clearTelemetryForUser(user.id);
+    user.searchCount = 0;
+    user.clickCount = 0;
+    user.recentSearches = [];
+    user.lastOnlineAt = null;
+    user.lastClosedAt = null;
+    user.lastBatteryPercent = null;
+    user.lastBatteryCharging = null;
+    user.lastNetworkLabel = '';
+    await Promise.all([
+      saveUser(user),
+      addActivity('user', meta.admin?.name || 'Admin', `Cleared activity metrics for "${user.name}".`),
+    ]);
+    res.json({ ok: true });
+  })
+);
+
+// ======================== ADMIN AVATAR LIBRARY ========================
+
+app.post(
+  '/api/admin/avatars',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+    const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
+
+    if (label.length < 1 || label.length > 60) {
+      res.status(400).json({ error: 'Please provide a short label (1–60 characters).' });
+      return;
+    }
+    if (!imageUrl || !isSafeAvatarUrl(imageUrl)) {
+      res.status(400).json({ error: 'Please upload a valid PNG/JPG/WebP image or paste an https:// image URL.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const record: AvatarRecord = {
+      id: crypto.randomUUID(),
+      label,
+      imageUrl,
+      accessMode: 'all_except',
+      hiddenFromUserIds: [],
+      allowedUserIds: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    await Promise.all([
+      saveAvatar(record),
+      addActivity('settings', meta.admin?.name || 'Admin', `Published profile picture "${label}".`),
+    ]);
+    res.status(201).json({ ok: true, avatar: serializeAvatar(record) });
+  })
+);
+
+app.put(
+  '/api/admin/avatars/:id/access',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const avatar = await getAvatarById(req.params.id);
+    if (!avatar) {
+      res.status(404).json({ error: 'Profile picture not found.' });
+      return;
+    }
+
+    const body = req.body || {};
+    if (body.accessMode === 'all_except' || body.accessMode === 'only_selected') {
+      avatar.accessMode = body.accessMode;
+    }
+    if (Array.isArray(body.hiddenFromUserIds)) {
+      avatar.hiddenFromUserIds = body.hiddenFromUserIds.filter((id: unknown) => typeof id === 'string');
+    }
+    if (Array.isArray(body.allowedUserIds)) {
+      avatar.allowedUserIds = body.allowedUserIds.filter((id: unknown) => typeof id === 'string');
+    }
+
+    let message = `Updated visibility rules for profile pic "${avatar.label}".`;
+    if (typeof body.userId === 'string' && typeof body.visible === 'boolean') {
+      const uid = body.userId;
+      if (avatar.accessMode === 'all_except') {
+        if (body.visible) {
+          avatar.hiddenFromUserIds = avatar.hiddenFromUserIds.filter((id) => id !== uid);
+        } else if (!avatar.hiddenFromUserIds.includes(uid)) {
+          avatar.hiddenFromUserIds.push(uid);
+        }
+      } else {
+        if (body.visible) {
+          if (!avatar.allowedUserIds.includes(uid)) avatar.allowedUserIds.push(uid);
+        } else {
+          avatar.allowedUserIds = avatar.allowedUserIds.filter((id) => id !== uid);
+        }
+      }
+      const targetUser = await getUserById(uid);
+      message = `${body.visible ? 'Shown' : 'Hid'} profile pic "${avatar.label}" ${body.visible ? 'for' : 'from'} ${targetUser?.name || 'user'}.`;
+    }
+
+    avatar.updatedAt = new Date().toISOString();
+    await Promise.all([saveAvatar(avatar), addActivity('settings', meta.admin?.name || 'Admin', message)]);
+    res.json({ ok: true, avatar: serializeAvatar(avatar) });
+  })
+);
+
+app.post(
+  '/api/admin/avatars/:id/assign',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const avatar = await getAvatarById(req.params.id);
+    if (!avatar) {
+      res.status(404).json({ error: 'Profile picture not found.' });
+      return;
+    }
+    const userId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    if (!userId) {
+      res.status(400).json({ error: 'User ID is required.' });
+      return;
+    }
+    const user = await getUserById(userId);
+    if (!user) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    user.avatarUrl = avatar.imageUrl;
+    // Also ensure the assigned avatar is visible to that user
+    if (avatar.accessMode === 'all_except') {
+      avatar.hiddenFromUserIds = avatar.hiddenFromUserIds.filter((id) => id !== user.id);
+    } else if (!avatar.allowedUserIds.includes(user.id)) {
+      avatar.allowedUserIds.push(user.id);
+    }
+    avatar.updatedAt = new Date().toISOString();
+
+    await Promise.all([
+      saveUser(user),
+      saveAvatar(avatar),
+      addActivity('user', meta.admin?.name || 'Admin', `Set profile pic "${avatar.label}" for "${user.name}".`),
+    ]);
+    res.json({ ok: true });
+  })
+);
+
+app.delete(
+  '/api/admin/avatars/:id',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const removed = await removeAvatar(req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'Profile picture not found.' });
+      return;
+    }
+    await addActivity('settings', meta.admin?.name || 'Admin', `Deleted profile picture "${removed.label}".`);
     res.json({ ok: true });
   })
 );

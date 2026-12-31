@@ -1,0 +1,171 @@
+import type { TelemetryEventType } from '../types';
+
+interface NavigatorBatteryManager {
+  level: number;
+  charging: boolean;
+}
+
+interface NavigatorConnection {
+  type?: string;
+  effectiveType?: string;
+  downlink?: number;
+  rtt?: number;
+  saveData?: boolean;
+}
+
+interface ExtendedNavigator extends Navigator {
+  getBattery?: () => Promise<NavigatorBatteryManager>;
+  connection?: NavigatorConnection;
+  mozConnection?: NavigatorConnection;
+  webkitConnection?: NavigatorConnection;
+}
+
+export interface ClientDeviceContext {
+  batteryPercent: number | null;
+  batteryCharging: boolean | null;
+  networkType: string;
+  effectiveType: string;
+  downlinkMbps: number | null;
+  rttMs: number | null;
+  saveData: boolean | null;
+}
+
+export async function collectDeviceContext(): Promise<ClientDeviceContext> {
+  const nav = navigator as ExtendedNavigator;
+  let batteryPercent: number | null = null;
+  let batteryCharging: boolean | null = null;
+
+  if (typeof nav.getBattery === 'function') {
+    try {
+      const bat = await nav.getBattery();
+      if (typeof bat.level === 'number' && Number.isFinite(bat.level)) {
+        batteryPercent = Math.round(Math.max(0, Math.min(1, bat.level)) * 100);
+      }
+      if (typeof bat.charging === 'boolean') {
+        batteryCharging = bat.charging;
+      }
+    } catch {
+      // Blocked or unsupported browser
+    }
+  }
+
+  const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
+  const networkType = typeof conn?.type === 'string' && conn.type ? conn.type : '';
+  const effectiveType =
+    typeof conn?.effectiveType === 'string' && conn.effectiveType ? conn.effectiveType : '';
+  const downlinkMbps =
+    typeof conn?.downlink === 'number' && Number.isFinite(conn.downlink)
+      ? Math.round(conn.downlink * 10) / 10
+      : null;
+  const rttMs =
+    typeof conn?.rtt === 'number' && Number.isFinite(conn.rtt) ? Math.round(conn.rtt) : null;
+  const saveData = typeof conn?.saveData === 'boolean' ? conn.saveData : null;
+
+  return {
+    batteryPercent,
+    batteryCharging,
+    networkType,
+    effectiveType,
+    downlinkMbps,
+    rttMs,
+    saveData,
+  };
+}
+
+export interface TelemetryPayload {
+  type: TelemetryEventType;
+  label: string;
+  query?: string;
+  targetId?: string;
+}
+
+export async function sendTelemetryEvent(payload: TelemetryPayload): Promise<void> {
+  try {
+    const device = await collectDeviceContext();
+    await fetch('/api/telemetry', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'KeystoneVault',
+      },
+      credentials: 'include',
+      keepalive: payload.type === 'page_close',
+      body: JSON.stringify({
+        ...payload,
+        ...device,
+      }),
+    });
+  } catch {
+    // Telemetry must never break the user experience
+  }
+}
+
+export function sendCloseBeacon(cachedDevice: ClientDeviceContext | null, label = 'Closed vault'): void {
+  try {
+    const nav = navigator as ExtendedNavigator;
+    const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
+    const body = JSON.stringify({
+      type: 'page_close',
+      label,
+      batteryPercent: cachedDevice?.batteryPercent ?? null,
+      batteryCharging: cachedDevice?.batteryCharging ?? null,
+      networkType: (typeof conn?.type === 'string' && conn.type) || cachedDevice?.networkType || '',
+      effectiveType:
+        (typeof conn?.effectiveType === 'string' && conn.effectiveType) ||
+        cachedDevice?.effectiveType ||
+        '',
+      downlinkMbps:
+        typeof conn?.downlink === 'number' && Number.isFinite(conn.downlink)
+          ? Math.round(conn.downlink * 10) / 10
+          : (cachedDevice?.downlinkMbps ?? null),
+      rttMs:
+        typeof conn?.rtt === 'number' && Number.isFinite(conn.rtt)
+          ? Math.round(conn.rtt)
+          : (cachedDevice?.rttMs ?? null),
+      saveData:
+        typeof conn?.saveData === 'boolean' ? conn.saveData : (cachedDevice?.saveData ?? null),
+    });
+
+    if (typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([body], { type: 'application/json' });
+      const sent = navigator.sendBeacon('/api/telemetry', blob);
+      if (sent) return;
+    }
+
+    void fetch('/api/telemetry', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'KeystoneVault',
+      },
+      credentials: 'include',
+      keepalive: true,
+      body,
+    });
+  } catch {
+    // Ignore unload errors
+  }
+}
+
+export function formatNetworkLabel(networkType: string, effectiveType: string, downlinkMbps?: number | null): string {
+  const typeClean = networkType.trim();
+  const effClean = effectiveType.trim().toUpperCase();
+  const parts: string[] = [];
+  if (typeClean && typeClean !== 'unknown') {
+    parts.push(typeClean.charAt(0).toUpperCase() + typeClean.slice(1));
+  }
+  if (effClean && effClean !== 'UNKNOWN') {
+    parts.push(effClean);
+  }
+  let base = parts.join(' · ');
+  if (!base) base = 'Unavailable';
+  if (typeof downlinkMbps === 'number' && downlinkMbps > 0) {
+    base = `${base} (${downlinkMbps} Mbps)`;
+  }
+  return base;
+}
+
+export function formatBatteryLabel(percent: number | null, charging: boolean | null): string {
+  if (percent === null || percent === undefined) return 'Unavailable';
+  return `${percent}%${charging ? ' ⚡' : ''}`;
+}

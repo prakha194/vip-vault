@@ -2,18 +2,26 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   Activity,
+  ArrowLeft,
+  BatteryCharging,
+  BatteryMedium,
   Check,
+  ChevronRight,
+  Clock,
   CloudUpload,
   Copy,
   Download,
   Edit3,
   ExternalLink,
   FolderArchive,
+  Image as ImageIcon,
   KeyRound,
   LayoutDashboard,
   Lock,
   LogOut,
+  MapPin,
   MoreVertical,
+  MousePointerClick,
   Plus,
   RefreshCw,
   Search,
@@ -21,9 +29,11 @@ import {
   ShieldCheck,
   Smile,
   Trash2,
+  Upload,
   UserCheck,
   UserPlus,
   Users,
+  Wifi,
   X,
 } from 'lucide-react';
 import {
@@ -35,10 +45,15 @@ import {
   getInitials,
 } from '../lib/api';
 import { syncVaultSnapshotToFirestore } from '../lib/firebase';
+import { compressAvatarImage } from '../lib/image';
+import { formatBatteryLabel, formatNetworkLabel } from '../lib/telemetry';
 import type {
   AdminDashboardData,
+  AvatarItem,
   SessionInfo,
   SignupRequest,
+  TelemetryEventType,
+  UserMetricsResponse,
   VaultFile,
   VaultSettings,
   VipUser,
@@ -47,9 +62,43 @@ import { AppIcon } from './AppIcon';
 import { FileEditorModal } from './FileEditorModal';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
 
-type AdminTab = 'overview' | 'files' | 'users' | 'requests' | 'sessions' | 'settings';
+type AdminTab = 'overview' | 'files' | 'users' | 'avatars' | 'requests' | 'sessions' | 'settings';
 
 const AVATAR_COLORS = ['#CFA35B', '#5B8FB9', '#6B9E78', '#A67C6D', '#8C7BAE', '#5A9B9B'];
+
+function formatExactTime(iso: string | null): string {
+  if (!iso) return 'Never';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function telemetryTypeLabel(type: TelemetryEventType): string {
+  switch (type) {
+    case 'page_open':
+      return 'Opened site';
+    case 'page_close':
+      return 'Closed site';
+    case 'search':
+      return 'Search';
+    case 'download':
+      return 'Download';
+    case 'category':
+      return 'Filter';
+    case 'profile':
+      return 'Profile';
+    case 'checkin':
+      return 'Check-in';
+    default:
+      return 'Click';
+  }
+}
 
 interface AdminDashboardProps {
   session: SessionInfo;
@@ -74,12 +123,28 @@ export function AdminDashboard({
   const [fileSearch, setFileSearch] = useState('');
   const [userSearch, setUserSearch] = useState('');
 
+  // Per-user metrics detail page state
+  const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [userMetrics, setUserMetrics] = useState<UserMetricsResponse | null>(null);
+  const [metricsLoading, setMetricsLoading] = useState(false);
+  const [metricsError, setMetricsError] = useState('');
+  const [metricsClearing, setMetricsClearing] = useState(false);
+
   // Modals & Popovers
   const [openMenuFileId, setOpenMenuFileId] = useState<string | null>(null);
+  const [openMenuAvatarId, setOpenMenuAvatarId] = useState<string | null>(null);
   const [fileModalOpen, setFileModalOpen] = useState(false);
   const [editingFile, setEditingFile] = useState<VaultFile | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [profileTab, setProfileTab] = useState<'profile' | 'password'>('profile');
+
+  // Avatar library publish form state
+  const [newAvatarLabel, setNewAvatarLabel] = useState('');
+  const [newAvatarUrl, setNewAvatarUrl] = useState('');
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const [avatarSaving, setAvatarSaving] = useState(false);
+  const [avatarFormError, setAvatarFormError] = useState('');
+  const avatarFileInputRef = useRef<HTMLInputElement>(null);
 
   // Create / Edit User modal
   const [userModalOpen, setUserModalOpen] = useState(false);
@@ -91,6 +156,7 @@ export function AdminDashboard({
   const [uGreeting, setUGreeting] = useState('');
   const [uPasscode, setUPasscode] = useState('');
   const [uColor, setUColor] = useState(AVATAR_COLORS[0]);
+  const [uAvatarUrl, setUAvatarUrl] = useState('');
   const [uSaving, setUSaving] = useState(false);
   const [uError, setUError] = useState('');
 
@@ -108,6 +174,7 @@ export function AdminDashboard({
   const [syncingCloud, setSyncingCloud] = useState(false);
 
   const menuContainerRef = useRef<HTMLDivElement>(null);
+  const avatarMenuContainerRef = useRef<HTMLDivElement>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -129,9 +196,30 @@ export function AdminDashboard({
     }
   }, []);
 
+  const loadUserMetrics = useCallback(async (userId: string) => {
+    setMetricsLoading(true);
+    setMetricsError('');
+    try {
+      const res = await api.getUserMetrics(userId);
+      setUserMetrics(res);
+    } catch (err) {
+      setMetricsError(err instanceof Error ? err.message : 'Could not load user metrics.');
+    } finally {
+      setMetricsLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     void loadDashboard();
   }, [loadDashboard]);
+
+  useEffect(() => {
+    if (selectedUserId) {
+      void loadUserMetrics(selectedUserId);
+    } else {
+      setUserMetrics(null);
+    }
+  }, [selectedUserId, loadUserMetrics]);
 
   useEffect(() => {
     function handleOutside(e: MouseEvent) {
@@ -142,10 +230,17 @@ export function AdminDashboard({
       ) {
         setOpenMenuFileId(null);
       }
+      if (
+        openMenuAvatarId &&
+        avatarMenuContainerRef.current &&
+        !avatarMenuContainerRef.current.contains(e.target as Node)
+      ) {
+        setOpenMenuAvatarId(null);
+      }
     }
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
-  }, [openMenuFileId]);
+  }, [openMenuFileId, openMenuAvatarId]);
 
   const filteredFiles = useMemo(() => {
     if (!data) return [];
@@ -182,6 +277,7 @@ export function AdminDashboard({
     setUGreeting('');
     setUPasscode(generatePasscode());
     setUColor(AVATAR_COLORS[(data?.users.length || 0) % AVATAR_COLORS.length]);
+    setUAvatarUrl('');
     setUError('');
     setUserModalOpen(true);
   }
@@ -195,6 +291,7 @@ export function AdminDashboard({
     setUGreeting(user.greetingNote);
     setUPasscode('');
     setUColor(user.avatarColor || AVATAR_COLORS[0]);
+    setUAvatarUrl(user.avatarUrl || '');
     setUError('');
     setUserModalOpen(true);
   }
@@ -212,6 +309,7 @@ export function AdminDashboard({
           note: uNote.trim(),
           greetingNote: uGreeting.trim(),
           avatarColor: uColor,
+          avatarUrl: uAvatarUrl,
           ...(uPasscode.trim() ? { passcode: uPasscode.trim() } : {}),
         });
         showToast(`Updated ${uName.trim()}.`);
@@ -224,6 +322,7 @@ export function AdminDashboard({
           greetingNote: uGreeting.trim(),
           passcode: uPasscode.trim(),
           avatarColor: uColor,
+          avatarUrl: uAvatarUrl || undefined,
         });
         showToast(`Created VIP user ${uName.trim()}. Passcode ready to copy.`);
       }
@@ -233,6 +332,141 @@ export function AdminDashboard({
       setUError(err instanceof Error ? err.message : 'Could not save user.');
     } finally {
       setUSaving(false);
+    }
+  }
+
+  async function handleClearUserMetrics(userId: string, userName: string) {
+    setMetricsClearing(true);
+    try {
+      await api.clearUserMetrics(userId);
+      showToast(`Cleared activity metrics for ${userName}.`);
+      await Promise.all([loadDashboard(), loadUserMetrics(userId)]);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not clear metrics.');
+    } finally {
+      setMetricsClearing(false);
+    }
+  }
+
+  function isUserAllowedOnAvatar(avatar: AvatarItem, userId: string): boolean {
+    if (avatar.accessMode === 'only_selected') {
+      return avatar.allowedUserIds.includes(userId);
+    }
+    return !avatar.hiddenFromUserIds.includes(userId);
+  }
+
+  function summarizeAvatarReach(avatar: AvatarItem, totalUsers: number): string {
+    if (totalUsers === 0) return avatar.accessMode === 'only_selected' ? 'Selected only' : 'All users';
+    if (avatar.accessMode === 'only_selected') {
+      return `${avatar.allowedUserIds.length} of ${totalUsers} allowed`;
+    }
+    const hidden = avatar.hiddenFromUserIds.length;
+    return hidden === 0 ? `All ${totalUsers} users` : `${totalUsers - hidden} of ${totalUsers} users`;
+  }
+
+  async function handleAvatarFilePick(file: File | undefined) {
+    if (!file) return;
+    setAvatarFormError('');
+    setAvatarUploading(true);
+    try {
+      const dataUrl = await compressAvatarImage(file, 256, 0.82);
+      setNewAvatarUrl(dataUrl);
+      if (!newAvatarLabel.trim()) {
+        setNewAvatarLabel(file.name.replace(/\.[^.]+$/, '').slice(0, 40));
+      }
+    } catch (err) {
+      setAvatarFormError(err instanceof Error ? err.message : 'Could not process image.');
+    } finally {
+      setAvatarUploading(false);
+    }
+  }
+
+  async function handlePublishAvatar(e: FormEvent) {
+    e.preventDefault();
+    setAvatarFormError('');
+    if (!newAvatarLabel.trim()) {
+      setAvatarFormError('Please enter a short label for this profile picture.');
+      return;
+    }
+    if (!newAvatarUrl.trim()) {
+      setAvatarFormError('Upload an image or paste an image URL first.');
+      return;
+    }
+    setAvatarSaving(true);
+    try {
+      const res = await api.createAvatar({
+        label: newAvatarLabel.trim(),
+        imageUrl: newAvatarUrl.trim(),
+      });
+      setData((prev) => (prev ? { ...prev, avatars: [res.avatar, ...prev.avatars] } : prev));
+      setNewAvatarLabel('');
+      setNewAvatarUrl('');
+      showToast(`Published profile pic "${res.avatar.label}".`);
+    } catch (err) {
+      setAvatarFormError(err instanceof Error ? err.message : 'Could not publish profile picture.');
+    } finally {
+      setAvatarSaving(false);
+    }
+  }
+
+  async function handleToggleAvatarUser(avatar: AvatarItem, userId: string, currentlyVisible: boolean) {
+    try {
+      const res = await api.updateAvatarAccess(avatar.id, {
+        userId,
+        visible: !currentlyVisible,
+      });
+      setData((prev) =>
+        prev
+          ? { ...prev, avatars: prev.avatars.map((a) => (a.id === avatar.id ? res.avatar : a)) }
+          : prev
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update visibility.');
+    }
+  }
+
+  async function handleSetAvatarMode(avatar: AvatarItem, mode: 'all_open' | 'all_hidden') {
+    try {
+      const payload =
+        mode === 'all_open'
+          ? { accessMode: 'all_except' as const, hiddenFromUserIds: [] }
+          : { accessMode: 'only_selected' as const, allowedUserIds: [] };
+      const res = await api.updateAvatarAccess(avatar.id, payload);
+      setData((prev) =>
+        prev
+          ? { ...prev, avatars: prev.avatars.map((a) => (a.id === avatar.id ? res.avatar : a)) }
+          : prev
+      );
+      showToast(
+        mode === 'all_open'
+          ? `"${avatar.label}" is now visible to all users.`
+          : `"${avatar.label}" is now hidden from all users.`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update mode.');
+    }
+  }
+
+  async function handleAssignAvatar(avatar: AvatarItem, user: VipUser) {
+    try {
+      await api.assignAvatarToUser(avatar.id, user.id);
+      showToast(`Set "${avatar.label}" as ${user.name}'s profile picture.`);
+      await loadDashboard();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not assign profile picture.');
+    }
+  }
+
+  async function handleDeleteAvatar(avatar: AvatarItem) {
+    try {
+      await api.deleteAvatar(avatar.id);
+      setOpenMenuAvatarId(null);
+      setData((prev) =>
+        prev ? { ...prev, avatars: prev.avatars.filter((a) => a.id !== avatar.id) } : prev
+      );
+      showToast(`Deleted "${avatar.label}".`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not delete profile picture.');
     }
   }
 
@@ -436,6 +670,7 @@ export function AdminDashboard({
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'files', label: 'APK Vault', icon: FolderArchive, count: data?.stats.publishedFiles },
     { id: 'users', label: 'VIP Users', icon: Users, count: data?.stats.totalUsers },
+    { id: 'avatars', label: 'Profile Pics', icon: ImageIcon, count: data?.avatars?.length },
     {
       id: 'requests',
       label: 'Signups',
@@ -467,7 +702,10 @@ export function AdminDashboard({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  setTab(item.id);
+                  setSelectedUserId(null);
+                }}
                 className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-[#1A202B] text-[#F2F4F7]'
@@ -543,7 +781,9 @@ export function AdminDashboard({
             </span>
             <div className="min-w-0">
               <h1 className="font-display text-base sm:text-lg font-semibold text-[#F2F4F7] truncate">
-                {navItems.find((n) => n.id === tab)?.label}
+                {selectedUserId && tab === 'users'
+                  ? 'User Metrics'
+                  : navItems.find((n) => n.id === tab)?.label}
               </h1>
             </div>
           </div>
@@ -580,7 +820,10 @@ export function AdminDashboard({
             <button
               key={item.id}
               type="button"
-              onClick={() => setTab(item.id)}
+              onClick={() => {
+                setTab(item.id);
+                setSelectedUserId(null);
+              }}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                 tab === item.id ? 'bg-[#1D2432] text-[#F2F4F7]' : 'text-[#9CA3AF]'
               }`}
@@ -909,10 +1152,18 @@ export function AdminDashboard({
                                         >
                                           <div className="flex items-center gap-2.5 min-w-0">
                                             <div
-                                              className="w-6 h-6 rounded-md text-[10px] font-semibold text-[#0B0D11] flex items-center justify-center shrink-0"
+                                              className="w-6 h-6 rounded-md text-[10px] font-semibold text-[#0B0D11] flex items-center justify-center shrink-0 overflow-hidden"
                                               style={{ backgroundColor: user.avatarColor }}
                                             >
-                                              {getInitials(user.name)}
+                                              {user.avatarUrl ? (
+                                                <img
+                                                  src={user.avatarUrl}
+                                                  alt={user.name}
+                                                  className="w-full h-full object-cover"
+                                                />
+                                              ) : (
+                                                getInitials(user.name)
+                                              )}
                                             </div>
                                             <div className="min-w-0">
                                               <div className="text-xs font-medium text-[#F2F4F7] truncate">
@@ -977,8 +1228,367 @@ export function AdminDashboard({
                 </div>
               )}
 
-              {/* VIP USERS TAB */}
-              {tab === 'users' && (
+              {/* VIP USERS TAB + USER METRICS DETAIL PAGE */}
+              {tab === 'users' && selectedUserId && (
+                <div className="space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedUserId(null)}
+                      className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#12151C] border border-white/10 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/50"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5 text-[#CFA35B]" />
+                      Back to VIP Users
+                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={metricsLoading}
+                        onClick={() => void loadUserMetrics(selectedUserId)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#12151C] border border-white/10 text-xs font-medium text-[#E5E7EB] hover:border-white/25 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${metricsLoading ? 'animate-spin' : ''}`} />
+                        Refresh
+                      </button>
+                      {userMetrics && (
+                        <button
+                          type="button"
+                          disabled={metricsClearing}
+                          onClick={() =>
+                            void handleClearUserMetrics(userMetrics.user.id, userMetrics.user.name)
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#12151C] border border-red-500/25 text-xs font-medium text-red-300 hover:bg-red-500/10 disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Clear Logs
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {metricsError && (
+                    <div className="px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-200">
+                      {metricsError}
+                    </div>
+                  )}
+
+                  {metricsLoading && !userMetrics ? (
+                    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                      {[1, 2, 3, 4].map((i) => (
+                        <div key={i} className="h-24 rounded-xl bg-[#12151C] border border-white/8 animate-pulse" />
+                      ))}
+                    </div>
+                  ) : userMetrics ? (
+                    <div className="space-y-6">
+                      {/* Profile & Live Status Header */}
+                      <section className="rounded-xl bg-[#12151C] border border-white/8 p-5 space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                          <div className="flex items-center gap-4 min-w-0">
+                            <div className="relative shrink-0">
+                              <div
+                                className="w-14 h-14 rounded-xl text-base font-semibold text-[#0B0D11] flex items-center justify-center overflow-hidden ring-1 ring-white/10"
+                                style={{ backgroundColor: userMetrics.user.avatarColor }}
+                              >
+                                {userMetrics.user.avatarUrl ? (
+                                  <img
+                                    src={userMetrics.user.avatarUrl}
+                                    alt={userMetrics.user.name}
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  getInitials(userMetrics.user.name)
+                                )}
+                              </div>
+                              <span
+                                title={userMetrics.user.isOnline ? 'Online now' : 'Offline'}
+                                className={`w-3.5 h-3.5 rounded-full border-2 border-[#12151C] absolute -bottom-0.5 -right-0.5 ${
+                                  userMetrics.user.isOnline ? 'bg-emerald-400' : 'bg-[#4B5563]'
+                                }`}
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h2 className="font-display text-xl font-semibold text-[#F2F4F7] truncate">
+                                  {userMetrics.user.name}
+                                </h2>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                                    userMetrics.user.isOnline
+                                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                      : 'bg-white/5 text-[#9CA3AF] border border-white/10'
+                                  }`}
+                                >
+                                  {userMetrics.user.isOnline ? 'Online' : 'Offline'}
+                                </span>
+                              </div>
+                              <div className="text-xs text-[#9CA3AF] mt-0.5 truncate">
+                                @{userMetrics.user.username}
+                                {userMetrics.user.realIdentity
+                                  ? ` · ${userMetrics.user.realIdentity}`
+                                  : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => openEditUser(userMetrics.user)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/10 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/40 self-start sm:self-center"
+                          >
+                            <Edit3 className="w-3.5 h-3.5 text-[#CFA35B]" />
+                            Edit Member
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-3 border-t border-white/8 text-xs">
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
+                            <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
+                              <Clock className="w-3.5 h-3.5 text-[#CFA35B]" />
+                              Last Opened
+                            </div>
+                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums">
+                              {formatExactTime(userMetrics.user.lastOnlineAt)}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
+                            <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
+                              <Clock className="w-3.5 h-3.5 text-[#9CA3AF]" />
+                              Last Closed
+                            </div>
+                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums">
+                              {formatExactTime(userMetrics.user.lastClosedAt)}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
+                            <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
+                              {userMetrics.user.lastBatteryCharging ? (
+                                <BatteryCharging className="w-3.5 h-3.5 text-emerald-400" />
+                              ) : (
+                                <BatteryMedium className="w-3.5 h-3.5 text-[#CFA35B]" />
+                              )}
+                              Last Battery
+                            </div>
+                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums">
+                              {formatBatteryLabel(
+                                userMetrics.user.lastBatteryPercent,
+                                userMetrics.user.lastBatteryCharging
+                              )}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
+                            <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
+                              <Wifi className="w-3.5 h-3.5 text-[#5B8FB9]" />
+                              Network / Location
+                            </div>
+                            <div className="mt-1 font-medium text-[#F2F4F7] truncate">
+                              {userMetrics.user.lastNetworkLabel || 'Unavailable'}
+                            </div>
+                            {userMetrics.user.lastLocationLabel && (
+                              <div className="text-[11px] text-[#9CA3AF] truncate mt-0.5 flex items-center gap-1">
+                                <MapPin className="w-3 h-3 shrink-0" />
+                                {userMetrics.user.lastLocationLabel}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <p className="text-[11px] text-[#6B7280] leading-relaxed">
+                          Note: Browsers hide exact SIM carrier names (e.g., Jio/Airtel) for privacy, so network type &amp; speed are logged instead. Battery % is available on supporting browsers (like Android Chrome).
+                        </p>
+                      </section>
+
+                      {/* KPI Strip */}
+                      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                        <div className="rounded-xl bg-[#12151C] border border-white/8 p-4">
+                          <div className="text-xs text-[#9CA3AF]">Searches</div>
+                          <div className="mt-1.5 font-display text-2xl font-semibold text-[#F2F4F7] tabular-nums">
+                            {userMetrics.summary.totalSearches}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-[#12151C] border border-white/8 p-4">
+                          <div className="text-xs text-[#9CA3AF]">Clicks &amp; Downloads</div>
+                          <div className="mt-1.5 font-display text-2xl font-semibold text-[#CFA35B] tabular-nums">
+                            {userMetrics.summary.totalClicks}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-[#12151C] border border-white/8 p-4">
+                          <div className="text-xs text-[#9CA3AF]">Site Opens</div>
+                          <div className="mt-1.5 font-display text-2xl font-semibold text-emerald-300 tabular-nums">
+                            {userMetrics.summary.totalOpens}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-[#12151C] border border-white/8 p-4">
+                          <div className="text-xs text-[#9CA3AF]">Site Closes</div>
+                          <div className="mt-1.5 font-display text-2xl font-semibold text-[#CBD2DC] tabular-nums">
+                            {userMetrics.summary.totalCloses}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Top Searches & Most Clicked */}
+                      <div className="grid lg:grid-cols-2 gap-5">
+                        <section className="rounded-xl bg-[#12151C] border border-white/8 overflow-hidden">
+                          <div className="px-5 py-3.5 border-b border-white/8 flex items-center justify-between">
+                            <h3 className="text-sm font-semibold text-[#F2F4F7] flex items-center gap-2">
+                              <Search className="w-4 h-4 text-[#CFA35B]" />
+                              Search Queries
+                            </h3>
+                            <span className="text-[11px] text-[#6B7280] tabular-nums">
+                              {userMetrics.summary.topSearches.length} unique
+                            </span>
+                          </div>
+                          {userMetrics.summary.topSearches.length === 0 ? (
+                            <div className="p-6 text-center text-xs text-[#6B7280]">
+                              No searches logged yet.
+                            </div>
+                          ) : (
+                            <div className="divide-y divide-white/6 max-h-80 overflow-y-auto">
+                              {userMetrics.summary.topSearches.map((item) => (
+                                <div
+                                  key={item.query}
+                                  className="px-5 py-3 flex items-center justify-between gap-3 text-xs"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="font-medium text-[#F2F4F7] truncate">
+                                      “{item.query}”
+                                    </div>
+                                    <div className="text-[11px] text-[#6B7280] tabular-nums">
+                                      Last: {formatExactTime(item.lastAt)}
+                                    </div>
+                                  </div>
+                                  <span className="px-2 py-0.5 rounded-full bg-[#CFA35B]/15 text-[#CFA35B] font-semibold tabular-nums shrink-0">
+                                    {item.count}×
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </section>
+
+                        <section className="rounded-xl bg-[#12151C] border border-white/8 overflow-hidden">
+                          <div className="px-5 py-3.5 border-b border-white/8 flex items-center justify-between">
+                            <h3 className="text-sm font-semibold text-[#F2F4F7] flex items-center gap-2">
+                              <MousePointerClick className="w-4 h-4 text-[#5B8FB9]" />
+                              Most Clicked / Downloads
+                            </h3>
+                            <span className="text-[11px] text-[#6B7280] tabular-nums">
+                              {userMetrics.summary.topClicks.length} items
+                            </span>
+                          </div>
+                          {userMetrics.summary.topClicks.length === 0 ? (
+                            <div className="p-6 text-center text-xs text-[#6B7280]">
+                              No clicks or downloads logged yet.
+                            </div>
+                          ) : (
+                            <div className="divide-y divide-white/6 max-h-80 overflow-y-auto">
+                              {userMetrics.summary.topClicks.map((item) => (
+                                <div
+                                  key={`${item.type}:${item.label}`}
+                                  className="px-5 py-3 flex items-center justify-between gap-3 text-xs"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="font-medium text-[#F2F4F7] truncate">
+                                      {item.label}
+                                    </div>
+                                    <div className="text-[11px] text-[#6B7280] tabular-nums">
+                                      {telemetryTypeLabel(item.type)} · {formatExactTime(item.lastAt)}
+                                    </div>
+                                  </div>
+                                  <span className="px-2 py-0.5 rounded-full bg-[#5B8FB9]/15 text-[#93C5FD] font-semibold tabular-nums shrink-0">
+                                    {item.count}×
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </section>
+                      </div>
+
+                      {/* Full Activity Timeline */}
+                      <section className="rounded-xl bg-[#12151C] border border-white/8 overflow-hidden">
+                        <div className="px-5 py-3.5 border-b border-white/8 flex items-center justify-between">
+                          <h3 className="text-sm font-semibold text-[#F2F4F7]">
+                            Full Activity Timeline
+                          </h3>
+                          <span className="text-[11px] text-[#6B7280] tabular-nums">
+                            Latest {userMetrics.events.length} events
+                          </span>
+                        </div>
+                        {userMetrics.events.length === 0 ? (
+                          <div className="p-8 text-center text-xs text-[#6B7280]">
+                            Activity will appear here once {userMetrics.user.name} opens the vault, searches, or clicks links.
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-white/6 max-h-[520px] overflow-y-auto">
+                            {userMetrics.events.map((ev) => {
+                              const netText = formatNetworkLabel(
+                                ev.networkType,
+                                ev.effectiveType,
+                                ev.downlinkMbps
+                              );
+                              const batText = formatBatteryLabel(ev.batteryPercent, ev.batteryCharging);
+                              return (
+                                <div key={ev.id} className="px-5 py-3.5 space-y-1.5 text-xs">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <span
+                                        className={`px-2 py-0.5 rounded-md text-[10px] font-semibold shrink-0 ${
+                                          ev.type === 'search'
+                                            ? 'bg-[#CFA35B]/15 text-[#CFA35B]'
+                                            : ev.type === 'page_open'
+                                              ? 'bg-emerald-500/15 text-emerald-300'
+                                              : ev.type === 'page_close'
+                                                ? 'bg-white/10 text-[#CBD2DC]'
+                                                : ev.type === 'download'
+                                                  ? 'bg-[#5B8FB9]/20 text-[#93C5FD]'
+                                                  : 'bg-white/8 text-[#CBD2DC]'
+                                        }`}
+                                      >
+                                        {telemetryTypeLabel(ev.type)}
+                                      </span>
+                                      <span className="font-medium text-[#F2F4F7] truncate">
+                                        {ev.type === 'search' && ev.query ? `“${ev.query}”` : ev.label}
+                                      </span>
+                                    </div>
+                                    <span className="text-[11px] text-[#9CA3AF] tabular-nums whitespace-nowrap">
+                                      {formatExactTime(ev.createdAt)} · {formatRelativeDate(ev.createdAt)}
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#9CA3AF]">
+                                    <span className="inline-flex items-center gap-1 tabular-nums">
+                                      {ev.batteryCharging ? (
+                                        <BatteryCharging className="w-3 h-3 text-emerald-400" />
+                                      ) : (
+                                        <BatteryMedium className="w-3 h-3 text-[#CFA35B]" />
+                                      )}
+                                      {batText}
+                                    </span>
+                                    <span className="inline-flex items-center gap-1">
+                                      <Wifi className="w-3 h-3 text-[#5B8FB9]" />
+                                      {netText}
+                                      {typeof ev.rttMs === 'number' && ev.rttMs > 0
+                                        ? ` · ${ev.rttMs}ms`
+                                        : ''}
+                                    </span>
+                                    {ev.locationLabel && (
+                                      <span className="inline-flex items-center gap-1">
+                                        <MapPin className="w-3 h-3 text-[#9CA3AF]" />
+                                        {ev.locationLabel}
+                                      </span>
+                                    )}
+                                    <span className="text-[#6B7280]">{ev.userAgentLabel}</span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </section>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+
+              {tab === 'users' && !selectedUserId && (
                 <div className="space-y-5">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="relative flex-1 max-w-md">
@@ -1027,99 +1637,433 @@ export function AdminDashboard({
                       </button>
                     </div>
                   ) : (
-                    <div className="rounded-xl bg-[#12151C] border border-white/8 overflow-hidden">
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse">
-                          <thead>
-                            <tr className="border-b border-white/8 text-[11px] font-medium text-[#9CA3AF]">
-                              <th className="py-3 px-4">Member</th>
-                              <th className="py-3 px-4">Real Identity</th>
-                              <th className="py-3 px-4">Status</th>
-                              <th className="py-3 px-4 text-right">Downloads</th>
-                              <th className="py-3 px-4">Last Login</th>
-                              <th className="py-3 px-4 text-right">Actions</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-white/6 text-xs">
-                            {filteredUsers.map((user) => (
-                              <tr key={user.id} className="hover:bg-white/2">
-                                <td className="py-3 px-4">
-                                  <div className="flex items-center gap-3">
-                                    <div
-                                      className="w-8 h-8 rounded-lg text-[11px] font-semibold text-[#0B0D11] flex items-center justify-center shrink-0"
-                                      style={{ backgroundColor: user.avatarColor }}
-                                    >
-                                      {getInitials(user.name)}
-                                    </div>
-                                    <div className="min-w-0">
-                                      <div className="font-semibold text-[#F2F4F7]">{user.name}</div>
-                                      <div className="text-[11px] text-[#6B7280]">
-                                        @{user.username}
-                                        {user.activeSessionCount > 0
-                                          ? ` · ${user.activeSessionCount} active`
-                                          : ''}
-                                      </div>
-                                    </div>
-                                  </div>
-                                </td>
-                                <td className="py-3 px-4 text-[#CBD2DC] max-w-[200px] truncate">
-                                  {user.realIdentity || '—'}
-                                </td>
-                                <td className="py-3 px-4">
+                    <div className="space-y-3">
+                      {filteredUsers.map((user) => (
+                        <div
+                          key={user.id}
+                          onClick={() => setSelectedUserId(user.id)}
+                          className="rounded-xl bg-[#12151C] border border-white/8 hover:border-[#CFA35B]/45 p-4 sm:p-5 cursor-pointer transition-colors space-y-3"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="flex items-center gap-3.5 min-w-0">
+                              <div className="relative shrink-0">
+                                <div
+                                  className="w-10 h-10 rounded-lg text-xs font-semibold text-[#0B0D11] flex items-center justify-center overflow-hidden"
+                                  style={{ backgroundColor: user.avatarColor }}
+                                >
+                                  {user.avatarUrl ? (
+                                    <img
+                                      src={user.avatarUrl}
+                                      alt={user.name}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    getInitials(user.name)
+                                  )}
+                                </div>
+                                <span
+                                  title={user.isOnline ? 'Online now' : 'Offline'}
+                                  className={`w-2.5 h-2.5 rounded-full border-2 border-[#12151C] absolute -bottom-0.5 -right-0.5 ${
+                                    user.isOnline ? 'bg-emerald-400' : 'bg-[#4B5563]'
+                                  }`}
+                                />
+                              </div>
+
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-semibold text-sm text-[#F2F4F7] truncate">
+                                    {user.name}
+                                  </span>
                                   <span
-                                    className={
+                                    className={`text-[11px] font-medium ${
                                       user.status === 'active' ? 'text-emerald-300' : 'text-red-300'
-                                    }
+                                    }`}
                                   >
                                     {user.status === 'active' ? 'Active' : 'Suspended'}
                                   </span>
-                                </td>
-                                <td className="py-3 px-4 text-right tabular-nums text-[#CBD2DC]">
-                                  {user.totalDownloads}
-                                </td>
-                                <td className="py-3 px-4 tabular-nums text-[#9CA3AF]">
-                                  {formatRelativeDate(user.lastLoginAt)}
-                                </td>
-                                <td className="py-3 px-4">
-                                  <div className="flex items-center justify-end gap-1.5">
-                                    <button
-                                      type="button"
-                                      title='Send "Still remember password? 😁" check-in'
-                                      onClick={() => void handleTriggerReminder(user.id, user.name)}
-                                      className="p-2 rounded-lg text-[#9CA3AF] hover:text-[#CFA35B] hover:bg-white/6"
-                                    >
-                                      <Smile className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      title="Edit user or reset passcode"
-                                      onClick={() => openEditUser(user)}
-                                      className="p-2 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6"
-                                    >
-                                      <Edit3 className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleToggleUserStatus(user)}
-                                      className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-[#CBD2DC] hover:bg-white/6"
-                                    >
-                                      {user.status === 'active' ? 'Suspend' : 'Activate'}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      title="Delete user"
-                                      onClick={() => void handleDeleteUser(user)}
-                                      className="p-2 rounded-lg text-[#9CA3AF] hover:text-red-300 hover:bg-red-500/10"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                                  {user.isOnline && (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                                      Online
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-[#9CA3AF] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                  <span>@{user.username}</span>
+                                  {user.realIdentity && <span>· {user.realIdentity}</span>}
+                                  <span className="tabular-nums">· {user.totalDownloads} dl</span>
+                                  <span className="tabular-nums">· {user.searchCount || 0} searches</span>
+                                  <span className="tabular-nums">· {user.clickCount || 0} clicks</span>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Action Buttons (stopPropagation so row click opens metrics) */}
+                            <div
+                              className="flex items-center gap-1 shrink-0 self-end sm:self-center"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                title='Send "Still remember password? 😁" check-in'
+                                onClick={() => void handleTriggerReminder(user.id, user.name)}
+                                className="p-2 rounded-lg text-[#9CA3AF] hover:text-[#CFA35B] hover:bg-white/6"
+                              >
+                                <Smile className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Edit user or reset passcode"
+                                onClick={() => openEditUser(user)}
+                                className="p-2 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleUserStatus(user)}
+                                className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-[#CBD2DC] hover:bg-white/6"
+                              >
+                                {user.status === 'active' ? 'Suspend' : 'Activate'}
+                              </button>
+                              <button
+                                type="button"
+                                title="Delete user"
+                                onClick={() => void handleDeleteUser(user)}
+                                className="p-2 rounded-lg text-[#9CA3AF] hover:text-red-300 hover:bg-red-500/10"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Open metrics"
+                                onClick={() => setSelectedUserId(user.id)}
+                                className="p-2 rounded-lg text-[#CFA35B] hover:bg-[#CFA35B]/10"
+                              >
+                                <ChevronRight className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Inline Device & Last Seen Summary */}
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#9CA3AF] tabular-nums border-t border-white/6 pt-2.5">
+                            <span>Last seen: {formatRelativeDate(user.lastOnlineAt || user.lastLoginAt)}</span>
+                            <span>
+                              Battery: {formatBatteryLabel(user.lastBatteryPercent, user.lastBatteryCharging)}
+                            </span>
+                            {user.lastNetworkLabel && <span>Net: {user.lastNetworkLabel}</span>}
+                            {user.lastLocationLabel && <span>{user.lastLocationLabel}</span>}
+                          </div>
+
+                          {/* Under-User Recent Search Log List */}
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            <span className="inline-flex items-center gap-1 text-[11px] text-[#9CA3AF] mr-1">
+                              <Search className="w-3 h-3 text-[#CFA35B]" />
+                              Searches:
+                            </span>
+                            {user.recentSearches && user.recentSearches.length > 0 ? (
+                              user.recentSearches.map((q) => (
+                                <span
+                                  key={q}
+                                  className="px-2 py-0.5 rounded-md bg-[#0B0D11] border border-white/10 text-[11px] text-[#E5E7EB]"
+                                >
+                                  {q}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="text-[11px] text-[#6B7280]">No searches yet</span>
+                            )}
+                            <span className="ml-auto text-[11px] text-[#CFA35B] font-medium">
+                              Tap for full metrics →
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* PROFILE PICS / AVATAR LIBRARY TAB */}
+              {tab === 'avatars' && (
+                <div className="space-y-6" ref={avatarMenuContainerRef}>
+                  {/* Publish Form */}
+                  <form
+                    onSubmit={handlePublishAvatar}
+                    className="rounded-xl bg-[#12151C] border border-white/8 p-5 space-y-4"
+                  >
+                    <div>
+                      <h2 className="font-display text-base font-semibold text-[#F2F4F7]">
+                        Publish Profile Picture
+                      </h2>
+                      <p className="text-xs text-[#9CA3AF] mt-0.5">
+                        Published pics appear in users’ Profile Settings. Use the <strong className="text-[#E5E7EB]">⋮</strong> menu on any pic to toggle visibility per user or set it directly for someone.
+                      </p>
+                    </div>
+
+                    {avatarFormError && (
+                      <div className="px-3.5 py-2.5 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-200">
+                        {avatarFormError}
                       </div>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row gap-4 items-start">
+                      <div className="w-20 h-20 rounded-xl bg-[#0B0D11] border border-white/10 flex items-center justify-center overflow-hidden shrink-0">
+                        {newAvatarUrl ? (
+                          <img
+                            src={newAvatarUrl}
+                            alt="Preview"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <ImageIcon className="w-6 h-6 text-[#4B5563]" />
+                        )}
+                      </div>
+
+                      <div className="flex-1 w-full space-y-3">
+                        <div className="grid sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-medium text-[#CBD2DC] mb-1">
+                              Label
+                            </label>
+                            <input
+                              type="text"
+                              maxLength={60}
+                              value={newAvatarLabel}
+                              onChange={(e) => setNewAvatarLabel(e.target.value)}
+                              placeholder="e.g. Gold Crown"
+                              className="w-full px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/10 text-xs text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-[#CBD2DC] mb-1">
+                              Image URL <span className="text-[#6B7280]">(or upload below)</span>
+                            </label>
+                            <input
+                              type="url"
+                              value={newAvatarUrl.startsWith('data:') ? '' : newAvatarUrl}
+                              onChange={(e) => setNewAvatarUrl(e.target.value)}
+                              placeholder="https://..."
+                              className="w-full px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/10 text-xs text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <input
+                            ref={avatarFileInputRef}
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            onChange={(e) => {
+                              void handleAvatarFilePick(e.target.files?.[0]);
+                              e.target.value = '';
+                            }}
+                            className="hidden"
+                          />
+                          <button
+                            type="button"
+                            disabled={avatarUploading}
+                            onClick={() => avatarFileInputRef.current?.click()}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/12 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/50 disabled:opacity-50"
+                          >
+                            <Upload className="w-3.5 h-3.5 text-[#CFA35B]" />
+                            {avatarUploading ? 'Resizing...' : 'Upload Image'}
+                          </button>
+                          {newAvatarUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setNewAvatarUrl('')}
+                              className="px-3 py-2 rounded-lg text-xs text-[#9CA3AF] hover:text-[#F2F4F7]"
+                            >
+                              Clear
+                            </button>
+                          )}
+                          <button
+                            type="submit"
+                            disabled={avatarSaving || avatarUploading}
+                            className="ml-auto px-5 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] disabled:opacity-50"
+                          >
+                            {avatarSaving ? 'Publishing...' : 'Publish Pic'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </form>
+
+                  {/* Published Profile Pics Grid */}
+                  {!data.avatars || data.avatars.length === 0 ? (
+                    <div className="rounded-xl bg-[#12151C] border border-white/8 p-12 text-center">
+                      <ImageIcon className="w-8 h-8 text-[#6B7280] mx-auto mb-3" />
+                      <h3 className="text-base font-semibold text-[#F2F4F7] mb-1">
+                        No profile pictures published yet
+                      </h3>
+                      <p className="text-sm text-[#9CA3AF]">
+                        Upload PNG/JPG/WebP avatars above so VIP users can pick them in their Profile Settings.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                      {data.avatars.map((avatar) => {
+                        const menuOpen = openMenuAvatarId === avatar.id;
+                        return (
+                          <article
+                            key={avatar.id}
+                            className="relative rounded-2xl bg-[#12151C] border border-white/8 p-4 flex items-center gap-4"
+                          >
+                            <div className="w-16 h-16 rounded-xl bg-[#0B0D11] overflow-hidden shrink-0 ring-1 ring-white/10">
+                              <img
+                                src={avatar.imageUrl}
+                                alt={avatar.label}
+                                className="w-full h-full object-cover"
+                              />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <h3 className="font-display text-sm font-semibold text-[#F2F4F7] truncate">
+                                {avatar.label}
+                              </h3>
+                              <div className="text-[11px] text-[#CFA35B] mt-0.5 tabular-nums">
+                                Reach: {summarizeAvatarReach(avatar, data.users.length)}
+                              </div>
+                              <div className="text-[10px] text-[#6B7280] mt-0.5">
+                                Added {formatRelativeDate(avatar.createdAt)}
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => setOpenMenuAvatarId(menuOpen ? null : avatar.id)}
+                              aria-label={`Manage ${avatar.label}`}
+                              aria-expanded={menuOpen}
+                              className={`p-2 rounded-lg transition-colors shrink-0 ${
+                                menuOpen
+                                  ? 'bg-[#CFA35B] text-[#0B0D11]'
+                                  : 'text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6'
+                              }`}
+                            >
+                              <MoreVertical className="w-4 h-4" />
+                            </button>
+
+                            {menuOpen && (
+                              <div className="absolute right-4 top-16 z-40 w-[min(320px,calc(100%-2rem))] rounded-xl bg-[#161B25] border border-white/15 shadow-2xl overflow-hidden">
+                                <div className="px-4 py-3 border-b border-white/8 flex items-center justify-between">
+                                  <div>
+                                    <div className="text-xs font-semibold text-[#F2F4F7]">
+                                      User Profile Pic Control
+                                    </div>
+                                    <div className="text-[11px] text-[#9CA3AF]">
+                                      Toggle visibility or set directly for a user
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => setOpenMenuAvatarId(null)}
+                                    className="p-1 text-[#9CA3AF] hover:text-[#F2F4F7]"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+
+                                <div className="px-3 py-2 border-b border-white/8 flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSetAvatarMode(avatar, 'all_open')}
+                                    className="flex-1 py-1.5 text-[11px] font-medium rounded-md bg-[#0B0D11] border border-white/10 text-[#E5E7EB] hover:border-[#CFA35B]/40"
+                                  >
+                                    Show to All
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSetAvatarMode(avatar, 'all_hidden')}
+                                    className="flex-1 py-1.5 text-[11px] font-medium rounded-md bg-[#0B0D11] border border-white/10 text-[#E5E7EB] hover:border-white/25"
+                                  >
+                                    Hide All
+                                  </button>
+                                </div>
+
+                                <div className="max-h-60 overflow-y-auto divide-y divide-white/6">
+                                  {data.users.length === 0 ? (
+                                    <div className="p-4 text-center text-xs text-[#9CA3AF]">
+                                      No VIP users yet.
+                                    </div>
+                                  ) : (
+                                    data.users.map((user) => {
+                                      const allowed = isUserAllowedOnAvatar(avatar, user.id);
+                                      const isCurrent = user.avatarUrl === avatar.imageUrl;
+                                      return (
+                                        <div
+                                          key={user.id}
+                                          className="px-4 py-2.5 flex items-center justify-between gap-2"
+                                        >
+                                          <div className="flex items-center gap-2 min-w-0">
+                                            <div
+                                              className="w-6 h-6 rounded-md text-[10px] font-semibold text-[#0B0D11] flex items-center justify-center shrink-0 overflow-hidden"
+                                              style={{ backgroundColor: user.avatarColor }}
+                                            >
+                                              {user.avatarUrl ? (
+                                                <img
+                                                  src={user.avatarUrl}
+                                                  alt={user.name}
+                                                  className="w-full h-full object-cover"
+                                                />
+                                              ) : (
+                                                getInitials(user.name)
+                                              )}
+                                            </div>
+                                            <div className="min-w-0">
+                                              <div className="text-xs font-medium text-[#F2F4F7] truncate">
+                                                {user.name}
+                                              </div>
+                                              <button
+                                                type="button"
+                                                onClick={() => void handleAssignAvatar(avatar, user)}
+                                                className={`text-[10px] font-medium ${
+                                                  isCurrent
+                                                    ? 'text-emerald-300'
+                                                    : 'text-[#CFA35B] hover:underline'
+                                                }`}
+                                              >
+                                                {isCurrent ? 'Active pic ✓' : 'Set as their pic'}
+                                              </button>
+                                            </div>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            role="switch"
+                                            aria-checked={allowed}
+                                            aria-label={`Toggle visibility for ${user.name}`}
+                                            onClick={() =>
+                                              void handleToggleAvatarUser(avatar, user.id, allowed)
+                                            }
+                                            className={`w-10 h-5 rounded-full transition-colors p-0.5 shrink-0 ${
+                                              allowed ? 'bg-[#CFA35B]' : 'bg-[#2A3140]'
+                                            }`}
+                                          >
+                                            <div
+                                              className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                                                allowed ? 'translate-x-5' : 'translate-x-0'
+                                              }`}
+                                            />
+                                          </button>
+                                        </div>
+                                      );
+                                    })
+                                  )}
+                                </div>
+
+                                <div className="p-2 border-t border-white/8 bg-[#0F1218]">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteAvatar(avatar)}
+                                    className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-medium text-red-300 hover:bg-red-500/10"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    Delete Profile Pic
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </article>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1577,6 +2521,49 @@ export function AdminDashboard({
                   ))}
                 </div>
               </div>
+
+              {(uAvatarUrl || (data?.avatars && data.avatars.length > 0)) && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-medium text-[#CBD2DC]">Profile Picture</label>
+                    {uAvatarUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setUAvatarUrl('')}
+                        className="text-[11px] text-red-300 hover:underline"
+                      >
+                        Remove pic
+                      </button>
+                    )}
+                  </div>
+                  {data?.avatars && data.avatars.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {data.avatars.map((av) => {
+                        const selected = uAvatarUrl === av.imageUrl;
+                        return (
+                          <button
+                            key={av.id}
+                            type="button"
+                            title={av.label}
+                            onClick={() => setUAvatarUrl(av.imageUrl)}
+                            className={`w-9 h-9 rounded-lg overflow-hidden border transition-all ${
+                              selected
+                                ? 'border-[#CFA35B] ring-2 ring-[#CFA35B]/60'
+                                : 'border-white/10 hover:border-white/30'
+                            }`}
+                          >
+                            <img
+                              src={av.imageUrl}
+                              alt={av.label}
+                              className="w-full h-full object-cover"
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="pt-2 flex justify-end gap-2.5">
                 <button

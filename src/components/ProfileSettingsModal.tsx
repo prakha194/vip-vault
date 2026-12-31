@@ -1,8 +1,9 @@
-import { useState } from 'react';
-import type { FormEvent } from 'react';
-import { Check, Eye, EyeOff, KeyRound, LogOut, User, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import type { ChangeEvent, FormEvent } from 'react';
+import { Check, Eye, EyeOff, KeyRound, LogOut, Trash2, Upload, User, X } from 'lucide-react';
 import { api, formatRemainingTime, getInitials } from '../lib/api';
-import type { SessionInfo } from '../types';
+import { compressAvatarImage } from '../lib/image';
+import type { AvatarItem, SessionInfo } from '../types';
 
 const ACCENT_OPTIONS = ['#CFA35B', '#5B8FB9', '#6B9E78', '#A67C6D', '#8C7BAE', '#5A9B9B'];
 
@@ -25,6 +26,11 @@ export function ProfileSettingsModal({
   const [name, setName] = useState(session.name);
   const [greetingNote, setGreetingNote] = useState(session.greetingNote || '');
   const [avatarColor, setAvatarColor] = useState(session.avatarColor || '#CFA35B');
+  const [avatarUrl, setAvatarUrl] = useState(session.avatarUrl || '');
+  const [avatars, setAvatars] = useState<AvatarItem[]>([]);
+  const [loadingAvatars, setLoadingAvatars] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -34,6 +40,43 @@ export function ProfileSettingsModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+
+  useEffect(() => {
+    if (session.role !== 'user') return;
+    let active = true;
+    setLoadingAvatars(true);
+    api
+      .getAvatars()
+      .then((res) => {
+        if (active) setAvatars(res.avatars);
+      })
+      .catch(() => {
+        // Gallery is optional; user can still upload their own
+      })
+      .finally(() => {
+        if (active) setLoadingAvatars(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [session.role]);
+
+  async function handleAvatarUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError('');
+    setSuccess('');
+    setUploadingAvatar(true);
+    try {
+      const dataUrl = await compressAvatarImage(file, 256, 0.82);
+      setAvatarUrl(dataUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not process image.');
+    } finally {
+      setUploadingAvatar(false);
+    }
+  }
 
   async function handleSaveProfile(e: FormEvent) {
     e.preventDefault();
@@ -45,6 +88,7 @@ export function ProfileSettingsModal({
         name: name.trim(),
         greetingNote: session.role === 'user' ? greetingNote.trim() : undefined,
         avatarColor: session.role === 'user' ? avatarColor : undefined,
+        avatarUrl: session.role === 'user' ? avatarUrl : undefined,
       });
       await onUpdated();
       setSuccess('Profile updated.');
@@ -89,6 +133,8 @@ export function ProfileSettingsModal({
     }
   }
 
+  const previewSrc = session.role === 'user' ? avatarUrl : session.picture;
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
@@ -99,16 +145,16 @@ export function ProfileSettingsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-lg bg-[#12151C] border border-white/10 rounded-xl overflow-hidden shadow-2xl">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-white/8">
+      <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-[#12151C] border border-white/10 rounded-xl shadow-2xl">
+        <div className="sticky top-0 z-10 bg-[#12151C] flex items-center justify-between px-6 py-4 border-b border-white/8">
           <div className="flex items-center gap-3 min-w-0">
             <div
               className="w-10 h-10 rounded-lg flex items-center justify-center text-sm font-semibold text-[#0B0D11] shrink-0 overflow-hidden"
               style={{ backgroundColor: session.role === 'user' ? avatarColor : '#CFA35B' }}
             >
-              {session.picture ? (
+              {previewSrc ? (
                 <img
-                  src={session.picture}
+                  src={previewSrc}
                   alt={session.name}
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
@@ -186,6 +232,90 @@ export function ProfileSettingsModal({
 
           {tab === 'profile' ? (
             <form onSubmit={handleSaveProfile} className="space-y-4">
+              {session.role === 'user' && (
+                <div className="p-3.5 rounded-xl bg-[#0B0D11] border border-white/8 space-y-3">
+                  <div className="flex items-center gap-3.5">
+                    <div
+                      className="w-14 h-14 rounded-xl flex items-center justify-center text-base font-semibold text-[#0B0D11] shrink-0 overflow-hidden ring-1 ring-white/10"
+                      style={{ backgroundColor: avatarColor }}
+                    >
+                      {avatarUrl ? (
+                        <img
+                          src={avatarUrl}
+                          alt={name || session.name}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        getInitials(name || session.name)
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0 space-y-2">
+                      <div className="text-xs font-medium text-[#CBD2DC]">Profile Picture</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={(e) => void handleAvatarUpload(e)}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          disabled={uploadingAvatar}
+                          onClick={() => fileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161B25] border border-white/12 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/50 disabled:opacity-50"
+                        >
+                          <Upload className="w-3.5 h-3.5 text-[#CFA35B]" />
+                          {uploadingAvatar ? 'Resizing...' : 'Upload My Own'}
+                        </button>
+                        {avatarUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setAvatarUrl('')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-[#9CA3AF] hover:text-red-300 hover:bg-red-500/10"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {loadingAvatars ? (
+                    <div className="text-[11px] text-[#6B7280]">Loading vault avatars...</div>
+                  ) : avatars.length > 0 ? (
+                    <div className="pt-2 border-t border-white/8 space-y-2">
+                      <div className="text-[11px] text-[#9CA3AF]">Choose from Admin Library</div>
+                      <div className="grid grid-cols-5 sm:grid-cols-6 gap-2">
+                        {avatars.map((av) => {
+                          const selected = avatarUrl === av.imageUrl;
+                          return (
+                            <button
+                              key={av.id}
+                              type="button"
+                              title={av.label}
+                              onClick={() => setAvatarUrl(av.imageUrl)}
+                              className={`relative aspect-square rounded-lg overflow-hidden border transition-all ${
+                                selected
+                                  ? 'border-[#CFA35B] ring-2 ring-[#CFA35B]/60 scale-105'
+                                  : 'border-white/10 hover:border-white/30'
+                              }`}
+                            >
+                              <img
+                                src={av.imageUrl}
+                                alt={av.label}
+                                className="w-full h-full object-cover"
+                              />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">Display Name</label>
                 <input
@@ -225,7 +355,7 @@ export function ProfileSettingsModal({
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-[#CBD2DC] mb-2">Avatar Accent</label>
+                    <label className="block text-xs font-medium text-[#CBD2DC] mb-2">Initials Accent Color</label>
                     <div className="flex items-center gap-2.5">
                       {ACCENT_OPTIONS.map((hex) => (
                         <button
@@ -257,7 +387,7 @@ export function ProfileSettingsModal({
                 </button>
                 <button
                   type="submit"
-                  disabled={saving}
+                  disabled={saving || uploadingAvatar}
                   className="px-5 py-2.5 text-sm font-medium rounded-lg bg-[#CFA35B] text-[#0B0D11] hover:bg-[#DFB772] disabled:opacity-50 transition-colors"
                 >
                   {saving ? 'Saving...' : 'Save Profile'}
