@@ -1,0 +1,106 @@
+{
+  "admin": null,
+  "settings": {
+    "vaultName": "Keystone Vault",
+    "welcomeSubtitle": "Private member releases curated and controlled by the vault owner.",
+    "signupNotice": "Please share your real identity so we can verify your request — without it, getting VIP access is hard 🤗",
+    "reminderIntervalDays": 7,
+    "defaultSessionDays": 7,
+    "allowSignups": true
+  },
+  "users": [
+    {
+      "id": "931987c5-9482-46cc-adcc-3196f9e75bf7",
+      "name": "Rekila",
+      "username": "rekila",
+      "realIdentity": "",
+      "note": "",
+      "greetingNote": "😎",
+      "avatarColor": "#6B9E78",
+      "status": "active",
+      "passwordHash": "b4aebb37f8ad4fa3ac7585f1136497d68e2497115eeac21a03fb52ab6f6634afff7da30158a9a8350932f50bb9b30d43050c76dae986a495ef7f8741807c3b29",
+      "passwordSalt": "fc7e4b2ae7c37ec91c143e4a0fb1903c",
+      "passwordUpdatedAt": "2026-12-30T18:53:50.216Z",
+      "createdAt": "2026-12-30T18:53:50.216Z",
+      "lastLoginAt": null,
+      "lastReminderAt": null,
+      "reminderSnoozedUntil": null,
+      "totalDownloads": 0
+    }
+  ],
+  "files": [],
+  "signupRequests": [],
+  "sessions": [],
+  "activityLogs": [
+    {
+      "id": "f40a015f-7415-4404-9594-d1c39a658dab",
+      "type": "security",
+      "actor": "System",
+      "message": "Firebase project reconnected. First verified Google sign-in will lock admin ownership.",
+      "createdAt": "2026-12-30T19:12:35.786Z"
+    },
+    {
+      "id": "7054d5a0-76bf-447b-bb2e-f885c49b1189",
+      "type": "security",
+      "actor": "Prashant",
+      "message": "Sent password check-in prompt to \"Rekila\".",
+      "createdAt": "2026-12-30T18:54:03.335Z"
+    },
+    {
+      "id": "b8cb239a-655b-43c2-8c0e-c527c69d74ec",
+      "type": "security",
+      "actor": "Prashant",
+      "message": "Sent password check-in prompt to \"Rekila\".",
+      "createdAt": "2026-12-30T18:54:01.827Z"
+    },
+    {
+      "id": "f29d9fda-edbd-4a6c-887c-b16e97e0282c",
+      "type": "user",
+      "actor": "Prashant",
+      "message": "Created VIP user \"Rekila\".",
+      "createdAt": "2026-12-30T18:53:50.293Z"
+    },
+    {
+      "id": "0d4ff073-caff-4741-b24b-190ed5cae92f",
+      "type": "security",
+      "actor": "Prashant",
+      "message": "Sent password check-in prompt to all VIP users.",
+      "createdAt": "2026-12-30T18:51:46.476Z"
+    },
+    {
+      "id": "d37e2dd4-14d3-4496-8205-a017c2ca3f23",
+      "type": "file",
+      "actor": "Prashant",
+      "message": "Deleted \"Keystone Companion\".",
+      "createdAt": "2026-12-30T18:51:17.986Z"
+    },
+    {
+      "id": "4c2085b6-2aa6-4f2a-ab89-a600d8b0e9ac",
+      "type": "file",
+      "actor": "Prashant",
+      "message": "Deleted \"Prism Media Hub\".",
+      "createdAt": "2026-12-30T18:51:13.734Z"
+    },
+    {
+      "id": "88bdd38d-f0f3-4645-a1d7-86a414cee53e",
+      "type": "file",
+      "actor": "Prashant",
+      "message": "Deleted \"Orbit Shield\".",
+      "createdAt": "2026-12-30T18:51:05.134Z"
+    },
+    {
+      "id": "177d7822-32c8-438f-9fad-77c0e7371c38",
+      "type": "security",
+      "actor": "Prashant",
+      "message": "Locked server admin ownership to mgbruuhh@gmail.com.",
+      "createdAt": "2026-12-30T18:48:57.546Z"
+    },
+    {
+      "id": "888deb89-4890-49db-b610-54733cb4ef0e",
+      "type": "security",
+      "actor": "System",
+      "message": "Vault initialized. First verified Google sign-in will lock admin ownership.",
+      "createdAt": "2026-12-30T18:47:23.442Z"
+    }
+  ]
+}

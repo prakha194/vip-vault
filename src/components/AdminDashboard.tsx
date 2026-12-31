@@ -1,0 +1,1708 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
+import {
+  Activity,
+  Check,
+  CloudUpload,
+  Copy,
+  Download,
+  Edit3,
+  ExternalLink,
+  FolderArchive,
+  KeyRound,
+  LayoutDashboard,
+  Lock,
+  LogOut,
+  MoreVertical,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  ShieldCheck,
+  Smile,
+  Trash2,
+  UserCheck,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  api,
+  formatFileSize,
+  formatRelativeDate,
+  formatRemainingTime,
+  generatePasscode,
+  getInitials,
+} from '../lib/api';
+import { syncVaultSnapshotToFirestore } from '../lib/firebase';
+import type {
+  AdminDashboardData,
+  SessionInfo,
+  SignupRequest,
+  VaultFile,
+  VaultSettings,
+  VipUser,
+} from '../types';
+import { AppIcon } from './AppIcon';
+import { FileEditorModal } from './FileEditorModal';
+import { ProfileSettingsModal } from './ProfileSettingsModal';
+
+type AdminTab = 'overview' | 'files' | 'users' | 'requests' | 'sessions' | 'settings';
+
+const AVATAR_COLORS = ['#CFA35B', '#5B8FB9', '#6B9E78', '#A67C6D', '#8C7BAE', '#5A9B9B'];
+
+interface AdminDashboardProps {
+  session: SessionInfo;
+  onSessionRefresh: () => Promise<void>;
+  onConfigRefresh: () => Promise<void>;
+  onLogout: () => Promise<void>;
+}
+
+export function AdminDashboard({
+  session,
+  onSessionRefresh,
+  onConfigRefresh,
+  onLogout,
+}: AdminDashboardProps) {
+  const [tab, setTab] = useState<AdminTab>('files');
+  const [data, setData] = useState<AdminDashboardData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [toast, setToast] = useState('');
+
+  // Search filters
+  const [fileSearch, setFileSearch] = useState('');
+  const [userSearch, setUserSearch] = useState('');
+
+  // Modals & Popovers
+  const [openMenuFileId, setOpenMenuFileId] = useState<string | null>(null);
+  const [fileModalOpen, setFileModalOpen] = useState(false);
+  const [editingFile, setEditingFile] = useState<VaultFile | null>(null);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [profileTab, setProfileTab] = useState<'profile' | 'password'>('profile');
+
+  // Create / Edit User modal
+  const [userModalOpen, setUserModalOpen] = useState(false);
+  const [editingUser, setEditingUser] = useState<VipUser | null>(null);
+  const [uName, setUName] = useState('');
+  const [uUsername, setUUsername] = useState('');
+  const [uIdentity, setUIdentity] = useState('');
+  const [uNote, setUNote] = useState('');
+  const [uGreeting, setUGreeting] = useState('');
+  const [uPasscode, setUPasscode] = useState('');
+  const [uColor, setUColor] = useState(AVATAR_COLORS[0]);
+  const [uSaving, setUSaving] = useState(false);
+  const [uError, setUError] = useState('');
+
+  // Approve Request modal
+  const [approveTarget, setApproveTarget] = useState<SignupRequest | null>(null);
+  const [approveName, setApproveName] = useState('');
+  const [approvePasscode, setApprovePasscode] = useState('');
+  const [approveNote, setApproveNote] = useState('');
+  const [approveBusy, setApproveBusy] = useState(false);
+  const [approveError, setApproveError] = useState('');
+
+  // Settings draft
+  const [settingsDraft, setSettingsDraft] = useState<VaultSettings | null>(null);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [syncingCloud, setSyncingCloud] = useState(false);
+
+  const menuContainerRef = useRef<HTMLDivElement>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => {
+      setToast((prev) => (prev === msg ? '' : prev));
+    }, 3000);
+  }, []);
+
+  const loadDashboard = useCallback(async () => {
+    try {
+      const next = await api.getAdminDashboard();
+      setData(next);
+      setSettingsDraft(next.settings);
+      setError('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load admin dashboard.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadDashboard();
+  }, [loadDashboard]);
+
+  useEffect(() => {
+    function handleOutside(e: MouseEvent) {
+      if (
+        openMenuFileId &&
+        menuContainerRef.current &&
+        !menuContainerRef.current.contains(e.target as Node)
+      ) {
+        setOpenMenuFileId(null);
+      }
+    }
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [openMenuFileId]);
+
+  const filteredFiles = useMemo(() => {
+    if (!data) return [];
+    const q = fileSearch.trim().toLowerCase();
+    if (!q) return data.files;
+    return data.files.filter(
+      (f) =>
+        f.name.toLowerCase().includes(q) ||
+        f.description.toLowerCase().includes(q) ||
+        f.category.toLowerCase().includes(q) ||
+        f.version.toLowerCase().includes(q)
+    );
+  }, [data, fileSearch]);
+
+  const filteredUsers = useMemo(() => {
+    if (!data) return [];
+    const q = userSearch.trim().toLowerCase();
+    if (!q) return data.users;
+    return data.users.filter(
+      (u) =>
+        u.name.toLowerCase().includes(q) ||
+        u.username.toLowerCase().includes(q) ||
+        u.realIdentity.toLowerCase().includes(q) ||
+        u.note.toLowerCase().includes(q)
+    );
+  }, [data, userSearch]);
+
+  function openCreateUser() {
+    setEditingUser(null);
+    setUName('');
+    setUUsername('');
+    setUIdentity('');
+    setUNote('');
+    setUGreeting('');
+    setUPasscode(generatePasscode());
+    setUColor(AVATAR_COLORS[(data?.users.length || 0) % AVATAR_COLORS.length]);
+    setUError('');
+    setUserModalOpen(true);
+  }
+
+  function openEditUser(user: VipUser) {
+    setEditingUser(user);
+    setUName(user.name);
+    setUUsername(user.username);
+    setUIdentity(user.realIdentity);
+    setUNote(user.note);
+    setUGreeting(user.greetingNote);
+    setUPasscode('');
+    setUColor(user.avatarColor || AVATAR_COLORS[0]);
+    setUError('');
+    setUserModalOpen(true);
+  }
+
+  async function handleSaveUser(e: FormEvent) {
+    e.preventDefault();
+    setUError('');
+    setUSaving(true);
+    try {
+      if (editingUser) {
+        await api.updateUser(editingUser.id, {
+          name: uName.trim(),
+          username: uUsername.trim(),
+          realIdentity: uIdentity.trim(),
+          note: uNote.trim(),
+          greetingNote: uGreeting.trim(),
+          avatarColor: uColor,
+          ...(uPasscode.trim() ? { passcode: uPasscode.trim() } : {}),
+        });
+        showToast(`Updated ${uName.trim()}.`);
+      } else {
+        await api.createUser({
+          name: uName.trim(),
+          username: uUsername.trim(),
+          realIdentity: uIdentity.trim(),
+          note: uNote.trim(),
+          greetingNote: uGreeting.trim(),
+          passcode: uPasscode.trim(),
+          avatarColor: uColor,
+        });
+        showToast(`Created VIP user ${uName.trim()}. Passcode ready to copy.`);
+      }
+      setUserModalOpen(false);
+      await loadDashboard();
+    } catch (err) {
+      setUError(err instanceof Error ? err.message : 'Could not save user.');
+    } finally {
+      setUSaving(false);
+    }
+  }
+
+  async function handleToggleUserStatus(user: VipUser) {
+    const nextStatus = user.status === 'active' ? 'suspended' : 'active';
+    try {
+      await api.updateUser(user.id, { status: nextStatus });
+      showToast(`${user.name} marked ${nextStatus}.`);
+      await loadDashboard();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Update failed.');
+    }
+  }
+
+  async function handleDeleteUser(user: VipUser) {
+    try {
+      await api.deleteUser(user.id);
+      showToast(`Removed ${user.name}.`);
+      await loadDashboard();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Delete failed.');
+    }
+  }
+
+  async function handleTriggerReminder(userId?: string, label?: string) {
+    try {
+      await api.triggerReminder(userId);
+      showToast(
+        label
+          ? `Sent "Still remember password? 😁" prompt to ${label}.`
+          : 'Sent weekly password check-in prompt to all VIP users.'
+      );
+      await loadDashboard();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not send prompt.');
+    }
+  }
+
+  function isUserAllowedOnFile(file: VaultFile, userId: string): boolean {
+    if (file.accessMode === 'only_selected') {
+      return file.allowedUserIds.includes(userId);
+    }
+    return !file.hiddenFromUserIds.includes(userId);
+  }
+
+  function summarizeFileReach(file: VaultFile, totalUsers: number): string {
+    if (totalUsers === 0) return file.accessMode === 'only_selected' ? 'Selected only' : 'All users';
+    if (file.accessMode === 'only_selected') {
+      const count = file.allowedUserIds.length;
+      return `${count} of ${totalUsers} allowed`;
+    }
+    const hiddenCount = file.hiddenFromUserIds.length;
+    if (hiddenCount === 0) return `All ${totalUsers} users`;
+    return `${totalUsers - hiddenCount} of ${totalUsers} users`;
+  }
+
+  async function handleToggleFileUser(file: VaultFile, userId: string, currentlyVisible: boolean) {
+    try {
+      const res = await api.updateFileAccess(file.id, {
+        userId,
+        visible: !currentlyVisible,
+      });
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              files: prev.files.map((f) => (f.id === file.id ? res.file : f)),
+            }
+          : prev
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update access.');
+    }
+  }
+
+  async function handleSetFileMode(file: VaultFile, mode: 'all_open' | 'all_hidden' | 'only_selected') {
+    try {
+      const payload =
+        mode === 'all_open'
+          ? { accessMode: 'all_except' as const, hiddenFromUserIds: [] }
+          : mode === 'all_hidden'
+            ? { accessMode: 'only_selected' as const, allowedUserIds: [] }
+            : { accessMode: 'only_selected' as const };
+      const res = await api.updateFileAccess(file.id, payload);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              files: prev.files.map((f) => (f.id === file.id ? res.file : f)),
+            }
+          : prev
+      );
+      showToast(
+        mode === 'all_open'
+          ? `"${file.name}" is now visible to every user.`
+          : mode === 'all_hidden'
+            ? `"${file.name}" is now hidden from all users.`
+            : `"${file.name}" switched to selected users only.`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update access mode.');
+    }
+  }
+
+  async function handleDeleteFile(file: VaultFile) {
+    try {
+      await api.deleteFile(file.id);
+      setOpenMenuFileId(null);
+      showToast(`Deleted "${file.name}".`);
+      await loadDashboard();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Delete failed.');
+    }
+  }
+
+  async function handleApproveRequest(e: FormEvent) {
+    e.preventDefault();
+    if (!approveTarget) return;
+    setApproveError('');
+    setApproveBusy(true);
+    try {
+      await api.reviewSignupRequest(approveTarget.id, {
+        action: 'approve',
+        name: approveName.trim(),
+        passcode: approvePasscode.trim(),
+        adminNote: approveNote.trim(),
+      });
+      await navigator.clipboard?.writeText(approvePasscode.trim()).catch(() => {});
+      showToast(`Approved ${approveName.trim()}. Passcode copied to clipboard!`);
+      setApproveTarget(null);
+      await loadDashboard();
+    } catch (err) {
+      setApproveError(err instanceof Error ? err.message : 'Could not approve request.');
+    } finally {
+      setApproveBusy(false);
+    }
+  }
+
+  async function handleRejectRequest(req: SignupRequest) {
+    try {
+      await api.reviewSignupRequest(req.id, { action: 'reject' });
+      showToast(`Rejected request from ${req.realName}.`);
+      await loadDashboard();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not reject request.');
+    }
+  }
+
+  async function handleRevokeSession(id: string) {
+    try {
+      await api.revokeSession(id);
+      showToast(id === 'all-users' ? 'All VIP sessions revoked.' : 'Session revoked.');
+      await loadDashboard();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not revoke session.');
+    }
+  }
+
+  async function handleSaveSettings(e: FormEvent) {
+    e.preventDefault();
+    if (!settingsDraft) return;
+    setSavingSettings(true);
+    try {
+      await api.updateSettings(settingsDraft);
+      await Promise.all([loadDashboard(), onConfigRefresh()]);
+      showToast('Vault settings saved.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not save settings.');
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function handleSyncSnapshot() {
+    if (!data?.admin) return;
+    setSyncingCloud(true);
+    try {
+      await syncVaultSnapshotToFirestore({
+        uid: data.admin.uid,
+        vaultName: data.settings.vaultName,
+        activeUsers: data.stats.activeUsers,
+        publishedFiles: data.stats.publishedFiles,
+        pendingRequests: data.stats.pendingRequests,
+      });
+      showToast('Cloud metadata snapshot synced.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Cloud sync unavailable (sign in with Google first).');
+    } finally {
+      setSyncingCloud(false);
+    }
+  }
+
+  const copyText = (val: string, label: string) => {
+    void navigator.clipboard?.writeText(val).then(
+      () => showToast(`${label} copied!`),
+      () => showToast(`Could not copy ${label}.`)
+    );
+  };
+
+  const navItems: { id: AdminTab; label: string; icon: typeof LayoutDashboard; count?: number }[] = [
+    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'files', label: 'APK Vault', icon: FolderArchive, count: data?.stats.publishedFiles },
+    { id: 'users', label: 'VIP Users', icon: Users, count: data?.stats.totalUsers },
+    {
+      id: 'requests',
+      label: 'Signups',
+      icon: UserPlus,
+      count: data?.stats.pendingRequests || undefined,
+    },
+    { id: 'sessions', label: 'Sessions & Logs', icon: Activity },
+    { id: 'settings', label: 'Settings', icon: Settings },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#0B0D11] text-[#F2F4F7] flex flex-col lg:flex-row">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 bg-[#0F1218] border-r border-white/8 shrink-0">
+        <div className="h-16 px-5 flex items-center gap-3 border-b border-white/8">
+          <div className="w-8 h-8 rounded-lg bg-[#CFA35B]/15 border border-[#CFA35B]/35 flex items-center justify-center shrink-0">
+            <ShieldCheck className="w-4 h-4 text-[#CFA35B]" />
+          </div>
+          <span className="font-display text-base font-semibold text-[#F2F4F7] truncate">
+            {data?.settings.vaultName || 'Keystone Vault'}
+          </span>
+        </div>
+
+        <nav className="flex-1 p-3 space-y-1">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-[#1A202B] text-[#F2F4F7]'
+                    : 'text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/4'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Icon className={`w-4 h-4 ${active ? 'text-[#CFA35B]' : 'text-[#6B7280]'}`} />
+                  <span>{item.label}</span>
+                </span>
+                {item.count !== undefined && (
+                  <span
+                    className={`text-xs tabular-nums ${
+                      item.id === 'requests' && item.count > 0
+                        ? 'text-[#CFA35B] font-semibold'
+                        : 'text-[#6B7280]'
+                    }`}
+                  >
+                    {item.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-3 border-t border-white/8 space-y-1">
+          <button
+            type="button"
+            onClick={() => {
+              setProfileTab('profile');
+              setProfileOpen(true);
+            }}
+            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg hover:bg-white/5 transition-colors text-left"
+          >
+            <div className="w-8 h-8 rounded-lg bg-[#CFA35B] text-[#0B0D11] flex items-center justify-center text-xs font-semibold shrink-0 overflow-hidden">
+              {session.picture ? (
+                <img
+                  src={session.picture}
+                  alt={session.name}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                getInitials(session.name)
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-semibold text-[#F2F4F7] truncate">{session.name}</div>
+              <div className="text-[11px] text-[#9CA3AF] truncate">Owner Admin</div>
+            </div>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void onLogout();
+            }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2 rounded-lg text-xs font-medium text-[#9CA3AF] hover:text-red-300 hover:bg-red-500/10 transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sign out
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Workspace */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Bar */}
+        <header className="sticky top-0 z-30 h-16 bg-[#0B0D11]/90 backdrop-blur-md border-b border-white/8 px-4 sm:px-6 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="lg:hidden w-8 h-8 rounded-lg bg-[#CFA35B]/15 border border-[#CFA35B]/35 flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-4 h-4 text-[#CFA35B]" />
+            </span>
+            <div className="min-w-0">
+              <h1 className="font-display text-base sm:text-lg font-semibold text-[#F2F4F7] truncate">
+                {navItems.find((n) => n.id === tab)?.label}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingFile(null);
+                setFileModalOpen(true);
+              }}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Upload APK</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setProfileTab('profile');
+                setProfileOpen(true);
+              }}
+              className="lg:hidden p-2 rounded-lg bg-[#12151C] border border-white/10 text-[#E5E7EB]"
+              aria-label="Profile settings"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+          </div>
+        </header>
+
+        {/* Mobile Tab Strip */}
+        <div className="lg:hidden border-b border-white/8 px-4 py-2 overflow-x-auto flex items-center gap-1.5 bg-[#0F1218]">
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                tab === item.id ? 'bg-[#1D2432] text-[#F2F4F7]' : 'text-[#9CA3AF]'
+              }`}
+            >
+              {item.label}
+              {item.count !== undefined ? ` (${item.count})` : ''}
+            </button>
+          ))}
+        </div>
+
+        {/* Toast Feedback */}
+        {toast && (
+          <div className="fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl bg-[#181E29] border border-[#CFA35B]/40 text-xs font-medium text-[#F2F4F7] shadow-2xl flex items-center gap-2">
+            <Check className="w-4 h-4 text-[#CFA35B] shrink-0" />
+            <span>{toast}</span>
+          </div>
+        )}
+
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
+          {error && (
+            <div className="px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/25 text-sm text-red-200">
+              {error}
+            </div>
+          )}
+
+          {loading || !data ? (
+            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              {[1, 2, 3, 4].map((i) => (
+                <div key={i} className="h-24 rounded-xl bg-[#12151C] border border-white/8 animate-pulse" />
+              ))}
+            </div>
+          ) : (
+            <>
+              {/* OVERVIEW TAB */}
+              {tab === 'overview' && (
+                <div className="space-y-6">
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div className="rounded-xl bg-[#12151C] border border-white/8 p-5">
+                      <div className="text-xs text-[#9CA3AF]">Active VIP Users</div>
+                      <div className="mt-2 font-display text-3xl font-semibold text-[#F2F4F7] tabular-nums">
+                        {data.stats.activeUsers}
+                      </div>
+                      <div className="mt-1 text-[11px] text-[#6B7280] tabular-nums">
+                        {data.stats.totalUsers} total accounts
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[#12151C] border border-white/8 p-5">
+                      <div className="text-xs text-[#9CA3AF]">Published APKs</div>
+                      <div className="mt-2 font-display text-3xl font-semibold text-[#F2F4F7] tabular-nums">
+                        {data.stats.publishedFiles}
+                      </div>
+                      <div className="mt-1 text-[11px] text-[#6B7280] tabular-nums">
+                        {data.stats.totalDownloads} total downloads
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[#12151C] border border-white/8 p-5">
+                      <div className="text-xs text-[#9CA3AF]">Pending Signups</div>
+                      <div className="mt-2 font-display text-3xl font-semibold text-[#CFA35B] tabular-nums">
+                        {data.stats.pendingRequests}
+                      </div>
+                      <div className="mt-1 text-[11px] text-[#6B7280]">Awaiting review</div>
+                    </div>
+                    <div className="rounded-xl bg-[#12151C] border border-white/8 p-5">
+                      <div className="text-xs text-[#9CA3AF]">Active Sessions</div>
+                      <div className="mt-2 font-display text-3xl font-semibold text-[#F2F4F7] tabular-nums">
+                        {data.stats.activeSessions}
+                      </div>
+                      <div className="mt-1 text-[11px] text-[#6B7280] tabular-nums">
+                        {data.settings.defaultSessionDays}-day duration
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Quick Control Strip */}
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingFile(null);
+                        setFileModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Upload APK Release
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openCreateUser}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#12151C] border border-white/10 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/40 transition-colors"
+                    >
+                      <UserPlus className="w-3.5 h-3.5 text-[#CFA35B]" />
+                      Create VIP User
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleTriggerReminder()}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#12151C] border border-white/10 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/40 transition-colors"
+                    >
+                      <Smile className="w-3.5 h-3.5 text-[#CFA35B]" />
+                      Ask All: Remember Password?
+                    </button>
+                    {data.stats.pendingRequests > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setTab('requests')}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#CFA35B]/12 border border-[#CFA35B]/30 text-xs font-medium text-[#F3E2C2] hover:bg-[#CFA35B]/20 transition-colors"
+                      >
+                        <UserCheck className="w-3.5 h-3.5" />
+                        Review {data.stats.pendingRequests} Requests
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Recent Activity */}
+                  <section className="rounded-xl bg-[#12151C] border border-white/8 overflow-hidden">
+                    <div className="px-5 py-4 border-b border-white/8 flex items-center justify-between">
+                      <h2 className="text-sm font-semibold text-[#F2F4F7]">Recent Vault Activity</h2>
+                      <button
+                        type="button"
+                        onClick={() => setTab('sessions')}
+                        className="text-xs text-[#CFA35B] hover:underline"
+                      >
+                        View all
+                      </button>
+                    </div>
+                    <div className="divide-y divide-white/6">
+                      {data.activityLogs.slice(0, 8).map((log) => (
+                        <div key={log.id} className="px-5 py-3 flex items-center justify-between gap-4 text-xs">
+                          <div className="min-w-0">
+                            <span className="font-medium text-[#E5E7EB]">{log.actor}</span>
+                            <span className="text-[#6B7280] mx-2">·</span>
+                            <span className="text-[#9CA3AF]">{log.message}</span>
+                          </div>
+                          <span className="text-[#6B7280] tabular-nums whitespace-nowrap shrink-0">
+                            {formatRelativeDate(log.createdAt)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                </div>
+              )}
+
+              {/* APK VAULT / FILES TAB */}
+              {tab === 'files' && (
+                <div className="space-y-5" ref={menuContainerRef}>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="relative flex-1 max-w-md">
+                      <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="search"
+                        value={fileSearch}
+                        onChange={(e) => setFileSearch(e.target.value)}
+                        placeholder="Search published APK files..."
+                        className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#12151C] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B]"
+                      />
+                    </div>
+                    <p className="text-xs text-[#9CA3AF]">
+                      Tap the <strong className="text-[#E5E7EB]">⋮</strong> menu on any file to toggle individual user access.
+                    </p>
+                  </div>
+
+                  {filteredFiles.length === 0 ? (
+                    <div className="rounded-xl bg-[#12151C] border border-white/8 p-12 text-center">
+                      <FolderArchive className="w-8 h-8 text-[#6B7280] mx-auto mb-3" />
+                      <h3 className="text-base font-semibold text-[#F2F4F7] mb-1">No APK files yet</h3>
+                      <p className="text-sm text-[#9CA3AF] mb-5">
+                        Publish your first APK with an icon, description, direct file, or download link.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingFile(null);
+                          setFileModalOpen(true);
+                        }}
+                        className="px-4 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772]"
+                      >
+                        Upload First APK
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-5">
+                      {filteredFiles.map((file) => {
+                        const menuOpen = openMenuFileId === file.id;
+                        return (
+                          <article
+                            key={file.id}
+                            className="relative rounded-2xl bg-[#12151C] border border-white/8 p-5 flex flex-col justify-between"
+                          >
+                            <div>
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="flex items-start gap-3.5 min-w-0">
+                                  <AppIcon src={file.iconUrl} name={file.name} className="w-14 h-14" />
+                                  <div className="min-w-0 pt-0.5">
+                                    <h3 className="font-display text-base font-semibold text-[#F2F4F7] truncate">
+                                      {file.name}
+                                    </h3>
+                                    <div className="mt-0.5 text-xs text-[#9CA3AF] tabular-nums">
+                                      v{file.version} · {file.category}
+                                    </div>
+                                    <div className="mt-1 text-[11px] text-[#CFA35B] tabular-nums">
+                                      Reach: {summarizeFileReach(file, data.users.length)}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {/* Three-Dot Menu Button for Individual User Toggles */}
+                                <button
+                                  type="button"
+                                  onClick={() => setOpenMenuFileId(menuOpen ? null : file.id)}
+                                  aria-label={`Manage access and actions for ${file.name}`}
+                                  aria-expanded={menuOpen}
+                                  className={`p-2 rounded-lg transition-colors shrink-0 ${
+                                    menuOpen
+                                      ? 'bg-[#CFA35B] text-[#0B0D11]'
+                                      : 'text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6'
+                                  }`}
+                                >
+                                  <MoreVertical className="w-4 h-4" />
+                                </button>
+                              </div>
+
+                              {file.description && (
+                                <p className="mt-3.5 text-xs text-[#B6BDC9] leading-relaxed line-clamp-2">
+                                  {file.description}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="mt-5 pt-3.5 border-t border-white/8 flex items-center justify-between gap-3 text-[11px] text-[#7D8596] tabular-nums">
+                              <div className="truncate">
+                                {file.hasDirectFile
+                                  ? `${formatFileSize(file.directFileSize)} · Direct`
+                                  : file.externalUrl
+                                    ? 'External link'
+                                    : 'No link attached'}
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span>{file.downloadCount} dl</span>
+                                {file.hasDirectFile && (
+                                  <a
+                                    href={`/api/files/${encodeURIComponent(file.id)}/download`}
+                                    aria-label={`Download ${file.name}`}
+                                    className="p-1.5 rounded-md text-[#E5E7EB] hover:bg-white/8"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                  </a>
+                                )}
+                                {file.externalUrl && (
+                                  <a
+                                    href={file.externalUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    aria-label={`Open link for ${file.name}`}
+                                    className="p-1.5 rounded-md text-[#E5E7EB] hover:bg-white/8"
+                                  >
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* THREE-DOT POPOVER: Per-User Access Toggles & File Actions */}
+                            {menuOpen && (
+                              <div className="absolute right-4 top-14 z-40 w-[min(320px,calc(100%-2rem))] rounded-xl bg-[#161B25] border border-white/15 shadow-2xl overflow-hidden">
+                                <div className="px-4 py-3 border-b border-white/8 flex items-center justify-between">
+                                  <div>
+                                    <div className="text-xs font-semibold text-[#F2F4F7]">User File Access</div>
+                                    <div className="text-[11px] text-[#9CA3AF]">
+                                      {file.accessMode === 'all_except'
+                                        ? 'Shown to everyone except toggled off'
+                                        : 'Shown only to toggled on users'}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => setOpenMenuFileId(null)}
+                                    className="p-1 text-[#9CA3AF] hover:text-[#F2F4F7]"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+
+                                <div className="px-3 py-2 border-b border-white/8 flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSetFileMode(file, 'all_open')}
+                                    className="flex-1 py-1.5 text-[11px] font-medium rounded-md bg-[#0B0D11] border border-white/10 text-[#E5E7EB] hover:border-[#CFA35B]/40"
+                                  >
+                                    Show to All
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSetFileMode(file, 'all_hidden')}
+                                    className="flex-1 py-1.5 text-[11px] font-medium rounded-md bg-[#0B0D11] border border-white/10 text-[#E5E7EB] hover:border-white/25"
+                                  >
+                                    Hide All
+                                  </button>
+                                </div>
+
+                                <div className="max-h-56 overflow-y-auto divide-y divide-white/6">
+                                  {data.users.length === 0 ? (
+                                    <div className="p-4 text-center space-y-2">
+                                      <p className="text-xs text-[#9CA3AF]">
+                                        No VIP users created yet. Every new user will see this file by default.
+                                      </p>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenMenuFileId(null);
+                                          openCreateUser();
+                                        }}
+                                        className="text-xs font-medium text-[#CFA35B] hover:underline"
+                                      >
+                                        Create VIP User
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    data.users.map((user) => {
+                                      const allowed = isUserAllowedOnFile(file, user.id);
+                                      return (
+                                        <div
+                                          key={user.id}
+                                          className="px-4 py-2.5 flex items-center justify-between gap-3"
+                                        >
+                                          <div className="flex items-center gap-2.5 min-w-0">
+                                            <div
+                                              className="w-6 h-6 rounded-md text-[10px] font-semibold text-[#0B0D11] flex items-center justify-center shrink-0"
+                                              style={{ backgroundColor: user.avatarColor }}
+                                            >
+                                              {getInitials(user.name)}
+                                            </div>
+                                            <div className="min-w-0">
+                                              <div className="text-xs font-medium text-[#F2F4F7] truncate">
+                                                {user.name}
+                                              </div>
+                                              <div className="text-[10px] text-[#6B7280] truncate">
+                                                {user.status === 'suspended' ? 'Suspended' : allowed ? 'Can view' : 'Hidden'}
+                                              </div>
+                                            </div>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            role="switch"
+                                            aria-checked={allowed}
+                                            aria-label={`Toggle access for ${user.name}`}
+                                            onClick={() => void handleToggleFileUser(file, user.id, allowed)}
+                                            className={`w-10 h-5 rounded-full transition-colors p-0.5 shrink-0 ${
+                                              allowed ? 'bg-[#CFA35B]' : 'bg-[#2A3140]'
+                                            }`}
+                                          >
+                                            <div
+                                              className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                                                allowed ? 'translate-x-5' : 'translate-x-0'
+                                              }`}
+                                            />
+                                          </button>
+                                        </div>
+                                      );
+                                    })
+                                  )}
+                                </div>
+
+                                <div className="p-2 border-t border-white/8 flex items-center justify-between gap-1.5 bg-[#0F1218]">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenMenuFileId(null);
+                                      setEditingFile(file);
+                                      setFileModalOpen(true);
+                                    }}
+                                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-medium text-[#E5E7EB] hover:bg-white/6"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteFile(file)}
+                                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-medium text-red-300 hover:bg-red-500/10"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    Delete
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* VIP USERS TAB */}
+              {tab === 'users' && (
+                <div className="space-y-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="relative flex-1 max-w-md">
+                      <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="search"
+                        value={userSearch}
+                        onChange={(e) => setUserSearch(e.target.value)}
+                        placeholder="Search VIP users or real identity..."
+                        className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#12151C] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B]"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleTriggerReminder()}
+                        className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-lg bg-[#12151C] border border-white/10 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/40 whitespace-nowrap"
+                      >
+                        <Smile className="w-3.5 h-3.5 text-[#CFA35B]" />
+                        Ask All Check-in
+                      </button>
+                      <button
+                        type="button"
+                        onClick={openCreateUser}
+                        className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] whitespace-nowrap"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        Add VIP User
+                      </button>
+                    </div>
+                  </div>
+
+                  {filteredUsers.length === 0 ? (
+                    <div className="rounded-xl bg-[#12151C] border border-white/8 p-12 text-center">
+                      <Users className="w-8 h-8 text-[#6B7280] mx-auto mb-3" />
+                      <h3 className="text-base font-semibold text-[#F2F4F7] mb-1">No VIP members yet</h3>
+                      <p className="text-sm text-[#9CA3AF] mb-5">
+                        Create a member with a name and unique passcode, or approve a signup request.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={openCreateUser}
+                        className="px-4 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772]"
+                      >
+                        Create First VIP User
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl bg-[#12151C] border border-white/8 overflow-hidden">
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-white/8 text-[11px] font-medium text-[#9CA3AF]">
+                              <th className="py-3 px-4">Member</th>
+                              <th className="py-3 px-4">Real Identity</th>
+                              <th className="py-3 px-4">Status</th>
+                              <th className="py-3 px-4 text-right">Downloads</th>
+                              <th className="py-3 px-4">Last Login</th>
+                              <th className="py-3 px-4 text-right">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/6 text-xs">
+                            {filteredUsers.map((user) => (
+                              <tr key={user.id} className="hover:bg-white/2">
+                                <td className="py-3 px-4">
+                                  <div className="flex items-center gap-3">
+                                    <div
+                                      className="w-8 h-8 rounded-lg text-[11px] font-semibold text-[#0B0D11] flex items-center justify-center shrink-0"
+                                      style={{ backgroundColor: user.avatarColor }}
+                                    >
+                                      {getInitials(user.name)}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className="font-semibold text-[#F2F4F7]">{user.name}</div>
+                                      <div className="text-[11px] text-[#6B7280]">
+                                        @{user.username}
+                                        {user.activeSessionCount > 0
+                                          ? ` · ${user.activeSessionCount} active`
+                                          : ''}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="py-3 px-4 text-[#CBD2DC] max-w-[200px] truncate">
+                                  {user.realIdentity || '—'}
+                                </td>
+                                <td className="py-3 px-4">
+                                  <span
+                                    className={
+                                      user.status === 'active' ? 'text-emerald-300' : 'text-red-300'
+                                    }
+                                  >
+                                    {user.status === 'active' ? 'Active' : 'Suspended'}
+                                  </span>
+                                </td>
+                                <td className="py-3 px-4 text-right tabular-nums text-[#CBD2DC]">
+                                  {user.totalDownloads}
+                                </td>
+                                <td className="py-3 px-4 tabular-nums text-[#9CA3AF]">
+                                  {formatRelativeDate(user.lastLoginAt)}
+                                </td>
+                                <td className="py-3 px-4">
+                                  <div className="flex items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      title='Send "Still remember password? 😁" check-in'
+                                      onClick={() => void handleTriggerReminder(user.id, user.name)}
+                                      className="p-2 rounded-lg text-[#9CA3AF] hover:text-[#CFA35B] hover:bg-white/6"
+                                    >
+                                      <Smile className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Edit user or reset passcode"
+                                      onClick={() => openEditUser(user)}
+                                      className="p-2 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleToggleUserStatus(user)}
+                                      className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-[#CBD2DC] hover:bg-white/6"
+                                    >
+                                      {user.status === 'active' ? 'Suspend' : 'Activate'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Delete user"
+                                      onClick={() => void handleDeleteUser(user)}
+                                      className="p-2 rounded-lg text-[#9CA3AF] hover:text-red-300 hover:bg-red-500/10"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* SIGNUP REQUESTS TAB */}
+              {tab === 'requests' && (
+                <div className="space-y-4">
+                  {data.signupRequests.length === 0 ? (
+                    <div className="rounded-xl bg-[#12151C] border border-white/8 p-12 text-center">
+                      <UserCheck className="w-8 h-8 text-[#6B7280] mx-auto mb-3" />
+                      <h3 className="text-base font-semibold text-[#F2F4F7] mb-1">No signup requests yet</h3>
+                      <p className="text-sm text-[#9CA3AF]">
+                        Visitors who tap “Not VIP? Sign up” and share their real identity will appear here.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {data.signupRequests.map((req) => (
+                        <div
+                          key={req.id}
+                          className="rounded-xl bg-[#12151C] border border-white/8 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                        >
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="text-sm font-semibold text-[#F2F4F7]">{req.realName}</h3>
+                              <span className="text-[#6B7280]">·</span>
+                              <span
+                                className={`text-xs ${
+                                  req.status === 'pending'
+                                    ? 'text-[#CFA35B]'
+                                    : req.status === 'approved'
+                                      ? 'text-emerald-300'
+                                      : 'text-red-300'
+                                }`}
+                              >
+                                {req.status.charAt(0).toUpperCase() + req.status.slice(1)}
+                              </span>
+                              <span className="text-[#6B7280]">·</span>
+                              <span className="text-xs text-[#9CA3AF] tabular-nums">
+                                {formatRelativeDate(req.createdAt)}
+                              </span>
+                            </div>
+                            <div className="text-xs text-[#CBD2DC]">Identity contact: {req.contact}</div>
+                            {req.note && <p className="text-xs text-[#9CA3AF]">{req.note}</p>}
+                          </div>
+
+                          {req.status === 'pending' && (
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setApproveTarget(req);
+                                  setApproveName(req.realName);
+                                  setApprovePasscode(generatePasscode());
+                                  setApproveNote('');
+                                  setApproveError('');
+                                }}
+                                className="px-4 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] whitespace-nowrap"
+                              >
+                                Approve &amp; Assign Passcode
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleRejectRequest(req)}
+                                className="px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/10 text-xs text-[#9CA3AF] hover:text-red-300 hover:border-red-500/30 whitespace-nowrap"
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* SESSIONS & LOGS TAB */}
+              {tab === 'sessions' && (
+                <div className="grid lg:grid-cols-2 gap-6">
+                  <section className="rounded-xl bg-[#12151C] border border-white/8 overflow-hidden">
+                    <div className="px-5 py-4 border-b border-white/8 flex items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-sm font-semibold text-[#F2F4F7]">Active Login Sessions</h2>
+                        <p className="text-[11px] text-[#9CA3AF]">
+                          {data.sessions.length} active · default {data.settings.defaultSessionDays} days
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRevokeSession('all-users')}
+                        className="px-3 py-1.5 rounded-lg text-xs font-medium text-red-300 hover:bg-red-500/10 whitespace-nowrap"
+                      >
+                        Revoke All VIPs
+                      </button>
+                    </div>
+                    <div className="divide-y divide-white/6 max-h-[460px] overflow-y-auto">
+                      {data.sessions.map((s) => (
+                        <div key={s.id} className="px-5 py-3.5 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-[#F2F4F7] truncate">
+                              {s.userName}
+                            </div>
+                            <div className="text-[11px] text-[#9CA3AF] tabular-nums">
+                              {s.userAgentLabel} · {formatRemainingTime(s.expiresAt)}
+                            </div>
+                          </div>
+                          {!(s.role === 'admin' && s.userId === session.userId) && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRevokeSession(s.id)}
+                              className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-red-300 hover:bg-red-500/10 shrink-0"
+                            >
+                              Revoke
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+
+                  <section className="rounded-xl bg-[#12151C] border border-white/8 overflow-hidden">
+                    <div className="px-5 py-4 border-b border-white/8">
+                      <h2 className="text-sm font-semibold text-[#F2F4F7]">Security &amp; Activity Log</h2>
+                      <p className="text-[11px] text-[#9CA3AF]">Latest sign-ins, edits, and access changes</p>
+                    </div>
+                    <div className="divide-y divide-white/6 max-h-[460px] overflow-y-auto">
+                      {data.activityLogs.map((log) => (
+                        <div key={log.id} className="px-5 py-3 flex items-start justify-between gap-3 text-xs">
+                          <div className="min-w-0">
+                            <span className="font-medium text-[#E5E7EB]">{log.actor}</span>
+                            <span className="text-[#6B7280] mx-1.5">·</span>
+                            <span className="text-[#9CA3AF]">{log.message}</span>
+                          </div>
+                          <span className="text-[11px] text-[#6B7280] tabular-nums whitespace-nowrap shrink-0">
+                            {formatRelativeDate(log.createdAt)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                </div>
+              )}
+
+              {/* SETTINGS TAB */}
+              {tab === 'settings' && settingsDraft && (
+                <div className="grid lg:grid-cols-12 gap-6 items-start">
+                  <form
+                    onSubmit={handleSaveSettings}
+                    className="lg:col-span-7 rounded-xl bg-[#12151C] border border-white/8 p-6 space-y-5"
+                  >
+                    <div>
+                      <h2 className="font-display text-lg font-semibold text-[#F2F4F7]">
+                        Vault Personalization
+                      </h2>
+                      <p className="text-xs text-[#9CA3AF] mt-0.5">
+                        Customize branding, session length, and weekly passcode reminder timing.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">Vault Name</label>
+                      <input
+                        type="text"
+                        required
+                        minLength={2}
+                        maxLength={60}
+                        value={settingsDraft.vaultName}
+                        onChange={(e) =>
+                          setSettingsDraft({ ...settingsDraft, vaultName: e.target.value })
+                        }
+                        className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
+                        Welcome Subtitle
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={220}
+                        value={settingsDraft.welcomeSubtitle}
+                        onChange={(e) =>
+                          setSettingsDraft({ ...settingsDraft, welcomeSubtitle: e.target.value })
+                        }
+                        className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
+                        Signup Identity Notice
+                      </label>
+                      <textarea
+                        rows={3}
+                        maxLength={320}
+                        value={settingsDraft.signupNotice}
+                        onChange={(e) =>
+                          setSettingsDraft({ ...settingsDraft, signupNotice: e.target.value })
+                        }
+                        className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B] resize-none"
+                      />
+                    </div>
+
+                    <div className="grid sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
+                          Login Session Length (days)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={30}
+                          value={settingsDraft.defaultSessionDays}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              defaultSessionDays: Number(e.target.value) || 7,
+                            })
+                          }
+                          className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] tabular-nums focus:outline-none focus:border-[#CFA35B]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
+                          Password Check-in Every (days)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={30}
+                          value={settingsDraft.reminderIntervalDays}
+                          onChange={(e) =>
+                            setSettingsDraft({
+                              ...settingsDraft,
+                              reminderIntervalDays: Number(e.target.value) || 7,
+                            })
+                          }
+                          className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] tabular-nums focus:outline-none focus:border-[#CFA35B]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-2">
+                      <div>
+                        <div className="text-xs font-medium text-[#E5E7EB]">
+                          Allow “Not VIP? Sign up” Requests
+                        </div>
+                        <div className="text-[11px] text-[#6B7280]">
+                          Let visitors submit real identity requests for your review.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={settingsDraft.allowSignups}
+                        onClick={() =>
+                          setSettingsDraft({
+                            ...settingsDraft,
+                            allowSignups: !settingsDraft.allowSignups,
+                          })
+                        }
+                        className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+                          settingsDraft.allowSignups ? 'bg-[#CFA35B]' : 'bg-[#2A3140]'
+                        }`}
+                      >
+                        <div
+                          className={`w-5 h-5 rounded-full bg-white transition-transform ${
+                            settingsDraft.allowSignups ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="pt-2 border-t border-white/8 flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={savingSettings}
+                        className="px-5 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-sm font-semibold hover:bg-[#DFB772] disabled:opacity-50"
+                      >
+                        {savingSettings ? 'Saving...' : 'Save Settings'}
+                      </button>
+                    </div>
+                  </form>
+
+                  <div className="lg:col-span-5 space-y-5">
+                    <div className="rounded-xl bg-[#12151C] border border-white/8 p-6 space-y-3">
+                      <div className="flex items-center gap-2.5">
+                        <Lock className="w-4 h-4 text-[#CFA35B]" />
+                        <h3 className="text-sm font-semibold text-[#F2F4F7]">Server-Locked Owner Admin</h3>
+                      </div>
+                      <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                        Admin ownership is permanently locked to the first verified Google account that signed in. Other Google accounts cannot claim admin access.
+                      </p>
+                      <div className="px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/8 text-xs font-mono text-[#E5E7EB] break-all">
+                        {data.admin.email}
+                      </div>
+                      <div className="text-[11px] text-[#6B7280] tabular-nums">
+                        Locked {formatRelativeDate(data.admin.lockedAt)}
+                      </div>
+                      <div className="pt-2 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProfileTab('password');
+                            setProfileOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/10 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/40"
+                        >
+                          <KeyRound className="w-3.5 h-3.5 text-[#CFA35B]" />
+                          {data.admin.hasPasscode ? 'Change Admin Passcode' : 'Set Optional Passcode'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={syncingCloud}
+                          onClick={() => void handleSyncSnapshot()}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/10 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/40 disabled:opacity-50"
+                        >
+                          <CloudUpload className="w-3.5 h-3.5 text-[#CFA35B]" />
+                          {syncingCloud ? 'Syncing...' : 'Sync Cloud Backup'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* Create / Edit VIP User Modal */}
+      {userModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setUserModalOpen(false);
+          }}
+        >
+          <div className="w-full max-w-md bg-[#12151C] border border-white/10 rounded-xl shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-white/8 flex items-center justify-between">
+              <h2 className="font-display text-base font-semibold text-[#F2F4F7]">
+                {editingUser ? `Edit ${editingUser.name}` : 'Create VIP User'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setUserModalOpen(false)}
+                className="p-1.5 text-[#9CA3AF] hover:text-[#F2F4F7]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveUser} className="p-6 space-y-4">
+              {uError && (
+                <div className="px-3.5 py-2.5 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-200">
+                  {uError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">Display Name</label>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={80}
+                  value={uName}
+                  onChange={(e) => setUName(e.target.value)}
+                  placeholder="Member name"
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
+                  {editingUser ? 'New Passcode (leave blank to keep current)' : 'VIP Access Passcode'}
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    required={!editingUser}
+                    minLength={editingUser ? 0 : 4}
+                    maxLength={100}
+                    value={uPasscode}
+                    onChange={(e) => setUPasscode(e.target.value)}
+                    placeholder={editingUser ? 'Optional reset' : 'Enter unique passcode'}
+                    className="flex-1 px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm font-mono text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setUPasscode(generatePasscode())}
+                    title="Generate passcode"
+                    className="p-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-[#CFA35B] hover:border-[#CFA35B]/50"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                  </button>
+                  {uPasscode && (
+                    <button
+                      type="button"
+                      onClick={() => copyText(uPasscode, 'Passcode')}
+                      title="Copy passcode"
+                      className="p-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-[#E5E7EB] hover:border-white/25"
+                    >
+                      <Copy className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
+                  Real Identity Note <span className="text-[#6B7280]">(email / phone / handle)</span>
+                </label>
+                <input
+                  type="text"
+                  maxLength={140}
+                  value={uIdentity}
+                  onChange={(e) => setUIdentity(e.target.value)}
+                  placeholder="How you verified this person"
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
+                  Personalized Greeting <span className="text-[#6B7280]">(optional)</span>
+                </label>
+                <input
+                  type="text"
+                  maxLength={160}
+                  value={uGreeting}
+                  onChange={(e) => setUGreeting(e.target.value)}
+                  placeholder="Shown under welcome heading"
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#CBD2DC] mb-2">Profile Color</label>
+                <div className="flex items-center gap-2">
+                  {AVATAR_COLORS.map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() => setUColor(hex)}
+                      className={`w-7 h-7 rounded-lg ${
+                        uColor === hex ? 'ring-2 ring-white ring-offset-2 ring-offset-[#12151C]' : 'opacity-75'
+                      }`}
+                      style={{ backgroundColor: hex }}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setUserModalOpen(false)}
+                  className="px-4 py-2 text-xs text-[#9CA3AF] hover:text-[#F2F4F7]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={uSaving}
+                  className="px-5 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] disabled:opacity-50"
+                >
+                  {uSaving ? 'Saving...' : editingUser ? 'Save User' : 'Create User'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Approve Signup Request Modal */}
+      {approveTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setApproveTarget(null);
+          }}
+        >
+          <div className="w-full max-w-md bg-[#12151C] border border-white/10 rounded-xl shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-white/8 flex items-center justify-between">
+              <h2 className="font-display text-base font-semibold text-[#F2F4F7]">Approve VIP Request</h2>
+              <button
+                type="button"
+                onClick={() => setApproveTarget(null)}
+                className="p-1.5 text-[#9CA3AF] hover:text-[#F2F4F7]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleApproveRequest} className="p-6 space-y-4">
+              <div className="px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/8 text-xs text-[#CBD2DC]">
+                <div className="font-medium text-[#F2F4F7]">{approveTarget.realName}</div>
+                <div className="text-[#9CA3AF] mt-0.5">{approveTarget.contact}</div>
+              </div>
+              {approveError && (
+                <div className="px-3.5 py-2.5 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-200">
+                  {approveError}
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">Display Name</label>
+                <input
+                  type="text"
+                  required
+                  value={approveName}
+                  onChange={(e) => setApproveName(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">Assign Passcode</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    required
+                    minLength={4}
+                    value={approvePasscode}
+                    onChange={(e) => setApprovePasscode(e.target.value)}
+                    className="flex-1 px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm font-mono text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setApprovePasscode(generatePasscode())}
+                    className="p-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-[#CFA35B]"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="pt-2 flex justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setApproveTarget(null)}
+                  className="px-4 py-2 text-xs text-[#9CA3AF]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={approveBusy}
+                  className="px-5 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] disabled:opacity-50"
+                >
+                  {approveBusy ? 'Approving...' : 'Approve & Copy Passcode'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {fileModalOpen && (
+        <FileEditorModal
+          editingFile={editingFile}
+          onClose={() => {
+            setFileModalOpen(false);
+            setEditingFile(null);
+          }}
+          onSaved={loadDashboard}
+        />
+      )}
+
+      {profileOpen && (
+        <ProfileSettingsModal
+          session={session}
+          initialTab={profileTab}
+          onClose={() => setProfileOpen(false)}
+          onUpdated={async () => {
+            await Promise.all([onSessionRefresh(), loadDashboard()]);
+          }}
+          onLogout={onLogout}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Keystone Vault",
+  "description": "Private VIP passcode-gated APK distribution vault with server-locked Google admin controls, weekly session check-ins, and per-user file access permissions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

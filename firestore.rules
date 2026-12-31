@@ -1,0 +1,135 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isLockedAdmin() {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/adminLock/primary) &&
+        get(/databases/$(database)/documents/adminLock/primary).data.ownerUid == request.auth.uid;
+    }
+
+    function isValidAdminLock(data) {
+      return data.keys().hasAll(['ownerUid', 'claimedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'claimedAt']) &&
+        data.ownerUid is string &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == request.auth.uid &&
+        data.claimedAt == request.time;
+    }
+
+    function isValidAdminProfile(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'claimedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'name', 'claimedAt']) &&
+        data.uid is string &&
+        data.uid == adminUid &&
+        data.uid == request.auth.uid &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 254 &&
+        data.email == request.auth.token.email &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 120 &&
+        data.claimedAt is timestamp;
+    }
+
+    function isValidVaultSnapshot(data, adminUid) {
+      return data.keys().hasAll(['ownerUid', 'vaultName', 'activeUsers', 'publishedFiles', 'pendingRequests', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'vaultName', 'activeUsers', 'publishedFiles', 'pendingRequests', 'updatedAt']) &&
+        data.ownerUid is string &&
+        data.ownerUid == adminUid &&
+        data.ownerUid == request.auth.uid &&
+        data.vaultName is string &&
+        data.vaultName.size() >= 1 &&
+        data.vaultName.size() <= 80 &&
+        data.activeUsers is number &&
+        data.activeUsers >= 0 &&
+        data.publishedFiles is number &&
+        data.publishedFiles >= 0 &&
+        data.pendingRequests is number &&
+        data.pendingRequests >= 0 &&
+        data.updatedAt == request.time;
+    }
+
+    // Immutable admin lock: only the FIRST verified Google user can create 'primary'.
+    match /adminLock/{lockId} {
+      allow get: if isSignedIn() && isValidId(lockId);
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        lockId == 'primary' &&
+        isValidAdminLock(incoming()) &&
+        !exists(/databases/$(database)/documents/adminLock/primary) &&
+        existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid));
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Private admin profile: isolated to the owning UID only.
+    match /admins/{adminUid} {
+      allow get: if isOwner(adminUid) && isValidId(adminUid);
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(adminUid) &&
+        isOwner(adminUid) &&
+        isValidAdminProfile(incoming(), adminUid) &&
+        incoming().claimedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/adminLock/primary) &&
+        getAfter(/databases/$(database)/documents/adminLock/primary).data.ownerUid == request.auth.uid;
+      allow update: if isLockedAdmin() &&
+        isValidId(adminUid) &&
+        isOwner(adminUid) &&
+        isValidAdminProfile(incoming(), adminUid) &&
+        incoming().uid == existing().uid &&
+        incoming().claimedAt == existing().claimedAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name']);
+      allow delete: if false;
+    }
+
+    // Admin-only cloud metadata snapshots.
+    match /vaultBackups/{adminUid}/snapshots/{snapshotId} {
+      allow get: if isLockedAdmin() && isOwner(adminUid) && isValidId(adminUid) && isValidId(snapshotId);
+      allow list: if isLockedAdmin() && isOwner(adminUid) && resource.data.ownerUid == request.auth.uid;
+      allow create: if isLockedAdmin() &&
+        isOwner(adminUid) &&
+        isValidId(adminUid) &&
+        isValidId(snapshotId) &&
+        isValidVaultSnapshot(incoming(), adminUid);
+      allow update: if isLockedAdmin() &&
+        isOwner(adminUid) &&
+        isValidId(adminUid) &&
+        isValidId(snapshotId) &&
+        isValidVaultSnapshot(incoming(), adminUid) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['vaultName', 'activeUsers', 'publishedFiles', 'pendingRequests', 'updatedAt']);
+      allow delete: if isLockedAdmin() && isOwner(adminUid) && isValidId(adminUid) && isValidId(snapshotId);
+    }
+  }
+}

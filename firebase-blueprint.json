@@ -1,0 +1,108 @@
+{
+  "entities": {
+    "AdminLock": {
+      "title": "AdminLock",
+      "description": "Immutable lock record guaranteeing only the first verified Google user owns admin privileges.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the first Google account that claimed admin."
+        },
+        "claimedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin lock was claimed."
+        }
+      },
+      "required": ["ownerUid", "claimedAt"]
+    },
+    "AdminProfile": {
+      "title": "AdminProfile",
+      "description": "Private admin identity document storing PII accessible strictly to the locked owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Verified Google account email."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Admin display name."
+        },
+        "claimedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin account was locked."
+        }
+      },
+      "required": ["uid", "email", "name", "claimedAt"]
+    },
+    "VaultSnapshot": {
+      "title": "VaultSnapshot",
+      "description": "Admin-only cloud metadata snapshot recording vault catalog counts and settings (no passcodes or user PII).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Locked admin UID owning this snapshot."
+        },
+        "vaultName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Customized vault display name."
+        },
+        "activeUsers": {
+          "type": "number",
+          "description": "Count of active VIP user accounts."
+        },
+        "publishedFiles": {
+          "type": "number",
+          "description": "Count of published APK entries."
+        },
+        "pendingRequests": {
+          "type": "number",
+          "description": "Count of pending VIP signup requests."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when snapshot was recorded."
+        }
+      },
+      "required": ["ownerUid", "vaultName", "activeUsers", "publishedFiles", "pendingRequests", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/adminLock/{lockId}": {
+      "schema": { "$ref": "#/entities/AdminLock" },
+      "description": "Stores the immutable primary admin ownership lock document (lockId == 'primary')."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminProfile" },
+      "description": "Stores the locked admin's private profile isolated by UID."
+    },
+    "/vaultBackups/{adminUid}/snapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/VaultSnapshot" },
+      "description": "Admin-only cloud metadata snapshots of vault status."
+    }
+  }
+}

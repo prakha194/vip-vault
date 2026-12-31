@@ -1,0 +1,349 @@
+import { useState } from 'react';
+import type { FormEvent } from 'react';
+import { Check, Eye, EyeOff, KeyRound, LogOut, User, X } from 'lucide-react';
+import { api, formatRemainingTime, getInitials } from '../lib/api';
+import type { SessionInfo } from '../types';
+
+const ACCENT_OPTIONS = ['#CFA35B', '#5B8FB9', '#6B9E78', '#A67C6D', '#8C7BAE', '#5A9B9B'];
+
+interface ProfileSettingsModalProps {
+  session: SessionInfo;
+  onClose: () => void;
+  onUpdated: () => Promise<void>;
+  onLogout: () => Promise<void>;
+  initialTab?: 'profile' | 'password';
+}
+
+export function ProfileSettingsModal({
+  session,
+  onClose,
+  onUpdated,
+  onLogout,
+  initialTab = 'profile',
+}: ProfileSettingsModalProps) {
+  const [tab, setTab] = useState<'profile' | 'password'>(initialTab);
+  const [name, setName] = useState(session.name);
+  const [greetingNote, setGreetingNote] = useState(session.greetingNote || '');
+  const [avatarColor, setAvatarColor] = useState(session.avatarColor || '#CFA35B');
+
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPasswords, setShowPasswords] = useState(false);
+
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+
+  async function handleSaveProfile(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    setSuccess('');
+    setSaving(true);
+    try {
+      await api.updateProfile({
+        name: name.trim(),
+        greetingNote: session.role === 'user' ? greetingNote.trim() : undefined,
+        avatarColor: session.role === 'user' ? avatarColor : undefined,
+      });
+      await onUpdated();
+      setSuccess('Profile updated.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update profile.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleChangePassword(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    setSuccess('');
+    if (newPassword.trim().length < 4) {
+      setError('New passcode must be at least 4 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError('New passcodes do not match.');
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.changePassword({
+        currentPassword: currentPassword.trim(),
+        newPassword: newPassword.trim(),
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      await onUpdated();
+      setSuccess(
+        session.role === 'admin'
+          ? 'Admin passcode updated. Remember it for quick login!'
+          : 'Your VIP passcode has been changed. Keep it somewhere safe!'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not change passcode.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Profile Settings"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full max-w-lg bg-[#12151C] border border-white/10 rounded-xl overflow-hidden shadow-2xl">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-white/8">
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className="w-10 h-10 rounded-lg flex items-center justify-center text-sm font-semibold text-[#0B0D11] shrink-0 overflow-hidden"
+              style={{ backgroundColor: session.role === 'user' ? avatarColor : '#CFA35B' }}
+            >
+              {session.picture ? (
+                <img
+                  src={session.picture}
+                  alt={session.name}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                getInitials(name || session.name)
+              )}
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-[#F2F4F7] truncate">Profile Settings</h2>
+              <p className="text-xs text-[#9CA3AF] tabular-nums">
+                {session.role === 'admin' ? 'Owner' : 'VIP Member'} · {formatRemainingTime(session.sessionExpiresAt)}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close settings"
+            className="p-2 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/5 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="px-6 pt-4">
+          <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#0B0D11] border border-white/8">
+            <button
+              type="button"
+              onClick={() => {
+                setTab('profile');
+                setError('');
+                setSuccess('');
+              }}
+              className={`inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                tab === 'profile'
+                  ? 'bg-[#1C212C] text-[#F2F4F7]'
+                  : 'text-[#9CA3AF] hover:text-[#F2F4F7]'
+              }`}
+            >
+              <User className="w-3.5 h-3.5" />
+              Profile
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab('password');
+                setError('');
+                setSuccess('');
+              }}
+              className={`inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                tab === 'password'
+                  ? 'bg-[#1C212C] text-[#F2F4F7]'
+                  : 'text-[#9CA3AF] hover:text-[#F2F4F7]'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              Passcode
+            </button>
+          </div>
+        </div>
+
+        <div className="p-6">
+          {error && (
+            <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-200">
+              {error}
+            </div>
+          )}
+          {success && (
+            <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200 flex items-center gap-2">
+              <Check className="w-3.5 h-3.5 shrink-0" />
+              <span>{success}</span>
+            </div>
+          )}
+
+          {tab === 'profile' ? (
+            <form onSubmit={handleSaveProfile} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">Display Name</label>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={80}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                />
+              </div>
+
+              {session.role === 'admin' && session.email && (
+                <div>
+                  <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">Locked Google Account</label>
+                  <div className="px-3.5 py-2.5 rounded-lg bg-[#0B0D11]/60 border border-white/8 text-sm text-[#9CA3AF] font-mono">
+                    {session.email}
+                  </div>
+                </div>
+              )}
+
+              {session.role === 'user' && (
+                <>
+                  <div>
+                    <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
+                      Personal Welcome Note <span className="text-[#6B7280]">(optional)</span>
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={160}
+                      value={greetingNote}
+                      onChange={(e) => setGreetingNote(e.target.value)}
+                      placeholder="e.g. Builds for Pixel 9 Pro"
+                      className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[#CBD2DC] mb-2">Avatar Accent</label>
+                    <div className="flex items-center gap-2.5">
+                      {ACCENT_OPTIONS.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => setAvatarColor(hex)}
+                          aria-label={`Select color ${hex}`}
+                          className={`w-8 h-8 rounded-lg transition-transform ${
+                            avatarColor === hex ? 'ring-2 ring-white ring-offset-2 ring-offset-[#12151C] scale-105' : 'opacity-80 hover:opacity-100'
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              <div className="pt-2 flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void onLogout();
+                  }}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-[#9CA3AF] hover:text-red-300 rounded-lg hover:bg-red-500/10 transition-colors"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Sign out
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2.5 text-sm font-medium rounded-lg bg-[#CFA35B] text-[#0B0D11] hover:bg-[#DFB772] disabled:opacity-50 transition-colors"
+                >
+                  {saving ? 'Saving...' : 'Save Profile'}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={handleChangePassword} className="space-y-4">
+              {session.hasPassword && (
+                <div>
+                  <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">Current Passcode</label>
+                  <div className="relative">
+                    <input
+                      type={showPasswords ? 'text' : 'password'}
+                      required
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      placeholder="Enter your current passcode"
+                      className="w-full px-3.5 py-2.5 pr-10 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPasswords((v) => !v)}
+                      aria-label={showPasswords ? 'Hide passcode' : 'Show passcode'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-[#9CA3AF] hover:text-[#F2F4F7]"
+                    >
+                      {showPasswords ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {session.role === 'admin' && !session.hasPassword && (
+                <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                  You currently sign in with Google. Setting an optional master passcode lets you unlock the vault quickly with a password too.
+                </p>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">New Passcode</label>
+                <input
+                  type={showPasswords ? 'text' : 'password'}
+                  required
+                  minLength={4}
+                  maxLength={100}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Minimum 4 characters"
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">Confirm New Passcode</label>
+                <input
+                  type={showPasswords ? 'text' : 'password'}
+                  required
+                  minLength={4}
+                  maxLength={100}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter new passcode"
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                />
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2.5 text-sm font-medium text-[#9CA3AF] hover:text-[#F2F4F7] rounded-lg hover:bg-white/5 transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2.5 text-sm font-medium rounded-lg bg-[#CFA35B] text-[#0B0D11] hover:bg-[#DFB772] disabled:opacity-50 transition-colors"
+                >
+                  {saving ? 'Updating...' : 'Update Passcode'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

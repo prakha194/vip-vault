@@ -1,0 +1,544 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
+import {
+  Check,
+  Download,
+  ExternalLink,
+  KeyRound,
+  LogOut,
+  Menu,
+  Search,
+  Settings,
+  ShieldCheck,
+  Smile,
+  X,
+} from 'lucide-react';
+import { api, formatFileSize, formatRelativeDate, formatRemainingTime, getInitials } from '../lib/api';
+import type { PublicVaultConfig, SessionInfo, VaultFile } from '../types';
+import { AppIcon } from './AppIcon';
+import { ProfileSettingsModal } from './ProfileSettingsModal';
+
+interface UserPortalProps {
+  config: PublicVaultConfig;
+  session: SessionInfo;
+  onSessionRefresh: () => Promise<void>;
+  onLogout: () => Promise<void>;
+}
+
+export function UserPortal({ config, session, onSessionRefresh, onLogout }: UserPortalProps) {
+  const [files, setFiles] = useState<VaultFile[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [search, setSearch] = useState('');
+  const [category, setCategory] = useState('All');
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [profileTab, setProfileTab] = useState<'profile' | 'password'>('profile');
+
+  // Weekly "Still remember password? 😁" check-in state
+  const [showCheckIn, setShowCheckIn] = useState(session.reminderDue);
+  const [verifyMode, setVerifyMode] = useState(false);
+  const [verifyInput, setVerifyInput] = useState('');
+  const [checkInMsg, setCheckInMsg] = useState('');
+  const [checkInErr, setCheckInErr] = useState('');
+  const [checkInBusy, setCheckInBusy] = useState(false);
+
+  useEffect(() => {
+    setShowCheckIn(session.reminderDue);
+  }, [session.reminderDue]);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    api
+      .getVaultFiles()
+      .then((res) => {
+        if (!active) return;
+        setFiles(res.files);
+        setError('');
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : 'Unable to load files.');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    function handleClickOutside(e: MouseEvent) {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const categories = useMemo(() => {
+    const set = new Set<string>(['All']);
+    for (const f of files) {
+      if (f.category) set.add(f.category);
+    }
+    return Array.from(set);
+  }, [files]);
+
+  const filteredFiles = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return files.filter((file) => {
+      if (category !== 'All' && file.category !== category) return false;
+      if (!q) return true;
+      return (
+        file.name.toLowerCase().includes(q) ||
+        file.description.toLowerCase().includes(q) ||
+        file.category.toLowerCase().includes(q) ||
+        file.version.toLowerCase().includes(q)
+      );
+    });
+  }, [files, search, category]);
+
+  async function handleConfirmCheckIn() {
+    setCheckInBusy(true);
+    setCheckInErr('');
+    try {
+      await api.submitCheckIn({ mode: 'confirm' });
+      setCheckInMsg('Awesome! See you at next week’s check-in.');
+      setVerifyMode(false);
+      setTimeout(() => {
+        setShowCheckIn(false);
+        setCheckInMsg('');
+      }, 1500);
+      await onSessionRefresh();
+    } catch (err) {
+      setCheckInErr(err instanceof Error ? err.message : 'Could not record check-in.');
+    } finally {
+      setCheckInBusy(false);
+    }
+  }
+
+  async function handleVerifyCheckIn(e: FormEvent) {
+    e.preventDefault();
+    setCheckInBusy(true);
+    setCheckInErr('');
+    try {
+      await api.submitCheckIn({ mode: 'verify', currentPassword: verifyInput.trim() });
+      setCheckInMsg('Spot on! You still know your passcode by heart.');
+      setVerifyInput('');
+      setVerifyMode(false);
+      setTimeout(() => {
+        setShowCheckIn(false);
+        setCheckInMsg('');
+      }, 1800);
+      await onSessionRefresh();
+    } catch (err) {
+      setCheckInErr(err instanceof Error ? err.message : 'Passcode did not match.');
+    } finally {
+      setCheckInBusy(false);
+    }
+  }
+
+  async function handleSnoozeCheckIn() {
+    setCheckInBusy(true);
+    try {
+      await api.submitCheckIn({ mode: 'snooze' });
+      setShowCheckIn(false);
+      setVerifyMode(false);
+      await onSessionRefresh();
+    } finally {
+      setCheckInBusy(false);
+    }
+  }
+
+  async function handleExternalDownload(file: VaultFile) {
+    if (!file.externalUrl) return;
+    try {
+      const res = await api.trackExternalDownload(file.id);
+      setFiles((prev) =>
+        prev.map((f) => (f.id === file.id ? { ...f, downloadCount: res.downloadCount } : f))
+      );
+    } catch {
+      // still allow opening valid external link
+    }
+  }
+
+  function openProfile(tab: 'profile' | 'password') {
+    setProfileTab(tab);
+    setMenuOpen(false);
+    setProfileOpen(true);
+  }
+
+  return (
+    <div className="min-h-screen bg-[#0B0D11] text-[#F2F4F7]">
+      {/* User Top Bar: Profile on Left, Menu Bar on Right */}
+      <header className="sticky top-0 z-30 bg-[#0B0D11]/90 backdrop-blur-md border-b border-white/8">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+          {/* Top-Left: User Profile */}
+          <button
+            type="button"
+            onClick={() => openProfile('profile')}
+            className="flex items-center gap-3 min-w-0 py-1.5 pr-3 pl-1.5 rounded-xl hover:bg-white/5 transition-colors text-left"
+          >
+            <div
+              className="w-9 h-9 rounded-lg flex items-center justify-center text-xs font-semibold text-[#0B0D11] shrink-0"
+              style={{ backgroundColor: session.avatarColor || '#CFA35B' }}
+            >
+              {getInitials(session.name)}
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-[#F2F4F7] truncate max-w-[180px] sm:max-w-[260px]">
+                {session.name}
+              </div>
+              <div className="text-[11px] text-[#9CA3AF] tabular-nums truncate">
+                {config.vaultName} · {formatRemainingTime(session.sessionExpiresAt)}
+              </div>
+            </div>
+          </button>
+
+          {/* Top-Right: Menu Bar */}
+          <div className="relative shrink-0" ref={menuRef}>
+            <button
+              type="button"
+              onClick={() => setMenuOpen((v) => !v)}
+              aria-expanded={menuOpen}
+              aria-label="Open menu"
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#12151C] border border-white/10 text-xs font-medium text-[#E5E7EB] hover:border-white/20 hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Menu className="w-4 h-4 text-[#CFA35B]" />
+              <span>Menu</span>
+            </button>
+
+            {menuOpen && (
+              <div className="absolute right-0 mt-2 w-60 rounded-xl bg-[#141821] border border-white/12 shadow-2xl py-2 z-40">
+                <div className="px-4 py-2 border-b border-white/8 mb-1">
+                  <div className="text-xs font-medium text-[#F2F4F7] truncate">{session.name}</div>
+                  <div className="text-[11px] text-[#9CA3AF] tabular-nums">
+                    Session: {formatRemainingTime(session.sessionExpiresAt)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openProfile('profile')}
+                  className="w-full px-4 py-2.5 text-left text-xs font-medium text-[#E5E7EB] hover:bg-white/6 flex items-center gap-2.5 transition-colors"
+                >
+                  <Settings className="w-3.5 h-3.5 text-[#9CA3AF]" />
+                  Profile Settings
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openProfile('password')}
+                  className="w-full px-4 py-2.5 text-left text-xs font-medium text-[#E5E7EB] hover:bg-white/6 flex items-center gap-2.5 transition-colors"
+                >
+                  <KeyRound className="w-3.5 h-3.5 text-[#9CA3AF]" />
+                  Change Passcode
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCheckIn(true);
+                    setVerifyMode(true);
+                    setCheckInErr('');
+                    setCheckInMsg('');
+                    setMenuOpen(false);
+                  }}
+                  className="w-full px-4 py-2.5 text-left text-xs font-medium text-[#E5E7EB] hover:bg-white/6 flex items-center gap-2.5 transition-colors"
+                >
+                  <Smile className="w-3.5 h-3.5 text-[#CFA35B]" />
+                  Password Check-in
+                </button>
+                <div className="my-1 border-t border-white/8" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void onLogout();
+                  }}
+                  className="w-full px-4 py-2.5 text-left text-xs font-medium text-red-300 hover:bg-red-500/10 flex items-center gap-2.5 transition-colors"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Sign out
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-8">
+        {/* Friendly Weekly Password Check-In Card */}
+        {showCheckIn && (
+          <section className="rounded-xl bg-[#141821] border border-[#CFA35B]/30 p-5 sm:p-6">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+              <div className="flex items-start gap-3.5">
+                <div className="w-10 h-10 rounded-lg bg-[#CFA35B]/15 border border-[#CFA35B]/30 flex items-center justify-center shrink-0">
+                  <Smile className="w-5 h-5 text-[#CFA35B]" />
+                </div>
+                <div>
+                  <h2 className="font-display text-base font-semibold text-[#F2F4F7]">
+                    Hey {session.name}, still remember your password? 😁
+                  </h2>
+                  <p className="text-xs text-[#9CA3AF] mt-1 leading-relaxed">
+                    Just a friendly weekly check-in so you never get locked out when your 7-day session resets.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleSnoozeCheckIn}
+                aria-label="Dismiss reminder"
+                className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/5 self-end sm:self-start"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {checkInMsg && (
+              <div className="mt-4 px-3.5 py-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200 flex items-center gap-2">
+                <Check className="w-4 h-4 shrink-0" />
+                {checkInMsg}
+              </div>
+            )}
+
+            {checkInErr && (
+              <div className="mt-4 px-3.5 py-2.5 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-200">
+                {checkInErr}
+              </div>
+            )}
+
+            {verifyMode ? (
+              <form onSubmit={handleVerifyCheckIn} className="mt-4 flex flex-col sm:flex-row gap-2.5 max-w-lg">
+                <input
+                  type="password"
+                  required
+                  value={verifyInput}
+                  onChange={(e) => setVerifyInput(e.target.value)}
+                  placeholder="Type your current passcode to test it"
+                  className="flex-1 px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                />
+                <button
+                  type="submit"
+                  disabled={checkInBusy}
+                  className="px-4 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] disabled:opacity-50 whitespace-nowrap"
+                >
+                  {checkInBusy ? 'Checking...' : 'Verify'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVerifyMode(false)}
+                  className="px-3.5 py-2.5 rounded-lg text-xs text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/5"
+                >
+                  Cancel
+                </button>
+              </form>
+            ) : (
+              <div className="mt-4 flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={checkInBusy}
+                  onClick={handleConfirmCheckIn}
+                  className="px-4 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap"
+                >
+                  Yes, I remember!
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVerifyMode(true);
+                    setCheckInErr('');
+                  }}
+                  className="px-4 py-2 rounded-lg bg-[#0B0D11] border border-white/12 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/50 transition-colors whitespace-nowrap"
+                >
+                  Test my passcode
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openProfile('password')}
+                  className="px-4 py-2 rounded-lg text-xs font-medium text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/5 transition-colors whitespace-nowrap"
+                >
+                  Change password
+                </button>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Personalized Greeting & Search Bar */}
+        <section className="space-y-5">
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+            <div>
+              <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#F2F4F7] tracking-tight">
+                Welcome back, {session.name}
+              </h1>
+              <p className="text-sm text-[#9CA3AF] mt-1">
+                {session.greetingNote || config.welcomeSubtitle}
+              </p>
+            </div>
+            <div className="text-xs text-[#9CA3AF] tabular-nums shrink-0">
+              {files.length} {files.length === 1 ? 'release' : 'releases'} available to your account
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-[#6B7280] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search apps, versions, or descriptions..."
+                className="w-full pl-11 pr-4 py-3 rounded-xl bg-[#12151C] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B] transition-colors"
+              />
+            </div>
+
+            {categories.length > 2 && (
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-[#12151C] border border-white/8 overflow-x-auto shrink-0">
+                {categories.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setCategory(cat)}
+                    className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                      category === cat
+                        ? 'bg-[#202634] text-[#F2F4F7]'
+                        : 'text-[#9CA3AF] hover:text-[#F2F4F7]'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Attractive APK File Boxes */}
+        <section>
+          {error && (
+            <div className="mb-6 px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/25 text-sm text-red-200">
+              {error}
+            </div>
+          )}
+
+          {loading ? (
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
+              {[1, 2, 3].map((n) => (
+                <div
+                  key={n}
+                  className="h-56 rounded-2xl bg-[#12151C] border border-white/8 animate-pulse p-6"
+                />
+              ))}
+            </div>
+          ) : filteredFiles.length === 0 ? (
+            <div className="rounded-2xl bg-[#12151C] border border-white/8 p-12 text-center">
+              <ShieldCheck className="w-8 h-8 text-[#6B7280] mx-auto mb-3" />
+              <h3 className="text-base font-semibold text-[#F2F4F7] mb-1">
+                {search || category !== 'All' ? 'No matching apps found' : 'No releases assigned yet'}
+              </h3>
+              <p className="text-sm text-[#9CA3AF]">
+                {search || category !== 'All'
+                  ? 'Try a different search term or clear your filter.'
+                  : 'When the admin grants you access to APK files, they will appear right here.'}
+              </p>
+            </div>
+          ) : (
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
+              {filteredFiles.map((file) => (
+                <article
+                  key={file.id}
+                  className="group flex flex-col justify-between rounded-2xl bg-[#12151C] border border-white/8 hover:border-[#CFA35B]/40 p-6 transition-colors"
+                >
+                  <div>
+                    <div className="flex items-start gap-4">
+                      <AppIcon src={file.iconUrl} name={file.name} className="w-16 h-16" />
+                      <div className="min-w-0 flex-1 pt-0.5">
+                        <h3 className="font-display text-lg font-semibold text-[#F2F4F7] leading-snug truncate">
+                          {file.name}
+                        </h3>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#9CA3AF] tabular-nums">
+                          <span>v{file.version}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{file.category}</span>
+                          {file.hasDirectFile && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{formatFileSize(file.directFileSize)}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {file.description && (
+                      <p className="mt-4 text-sm text-[#B6BDC9] leading-relaxed line-clamp-3">
+                        {file.description}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="mt-6 pt-4 border-t border-white/8 space-y-2.5">
+                    <div className="flex items-center justify-between text-[11px] text-[#7D8596] tabular-nums">
+                      <span>Updated {formatRelativeDate(file.updatedAt)}</span>
+                      <span>{file.downloadCount} downloads</span>
+                    </div>
+
+                    {file.hasDirectFile || file.externalUrl ? (
+                      <div className="flex items-center gap-2.5">
+                        {file.hasDirectFile && (
+                          <a
+                            href={`/api/files/${encodeURIComponent(file.id)}/download`}
+                            className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Download APK</span>
+                          </a>
+                        )}
+                        {file.externalUrl && (
+                          <a
+                            href={file.externalUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => {
+                              void handleExternalDownload(file);
+                            }}
+                            className={`inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
+                              file.hasDirectFile
+                                ? 'bg-[#1A202C] text-[#E5E7EB] border border-white/10 hover:border-white/25'
+                                : 'flex-1 bg-[#CFA35B] text-[#0B0D11] hover:bg-[#DFB772]'
+                            }`}
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>{file.hasDirectFile ? 'Mirror' : 'Open Link'}</span>
+                          </a>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="py-2.5 px-4 rounded-xl bg-[#0B0D11] border border-white/8 text-center text-xs text-[#6B7280]">
+                        Release link not attached yet
+                      </div>
+                    )}
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      </main>
+
+      {profileOpen && (
+        <ProfileSettingsModal
+          session={session}
+          initialTab={profileTab}
+          onClose={() => setProfileOpen(false)}
+          onUpdated={onSessionRefresh}
+          onLogout={onLogout}
+        />
+      )}
+    </div>
+  );
+}
