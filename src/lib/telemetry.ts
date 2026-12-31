@@ -126,31 +126,65 @@ export function sendCloseBeacon(cachedDevice: ClientDeviceContext | null, label 
         typeof conn?.saveData === 'boolean' ? conn.saveData : (cachedDevice?.saveData ?? null),
     });
 
-    if (typeof navigator.sendBeacon === 'function') {
-      const blob = new Blob([body], { type: 'application/json' });
-      const sent = navigator.sendBeacon('/api/telemetry', blob);
-      if (sent) return;
+    // Prefer fetch keepalive so X-Requested-With, cookies, and JSON content-type are sent reliably on Android Chrome
+    try {
+      void fetch('/api/telemetry', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'KeystoneVault',
+        },
+        credentials: 'include',
+        keepalive: true,
+        body,
+      });
+      return;
+    } catch {
+      // Fallback to sendBeacon below
     }
 
-    void fetch('/api/telemetry', {
+    if (typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([body], { type: 'application/json' });
+      navigator.sendBeacon('/api/telemetry', blob);
+    }
+  } catch {
+    // Ignore unload errors
+  }
+}
+
+export async function sendHeartbeat(): Promise<void> {
+  try {
+    const device = await collectDeviceContext();
+    await fetch('/api/telemetry', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'KeystoneVault',
       },
       credentials: 'include',
-      keepalive: true,
-      body,
+      body: JSON.stringify({
+        type: 'heartbeat',
+        label: 'Active',
+        ...device,
+      }),
     });
   } catch {
-    // Ignore unload errors
+    // Ignore background heartbeat failures
   }
 }
 
-export function formatNetworkLabel(networkType: string, effectiveType: string, downlinkMbps?: number | null): string {
+export function formatNetworkLabel(
+  networkType: string,
+  effectiveType: string,
+  downlinkMbps?: number | null,
+  carrierLabel?: string
+): string {
   const typeClean = networkType.trim();
   const effClean = effectiveType.trim().toUpperCase();
   const parts: string[] = [];
+  if (carrierLabel && carrierLabel.trim()) {
+    parts.push(carrierLabel.trim());
+  }
   if (typeClean && typeClean !== 'unknown') {
     parts.push(typeClean.charAt(0).toUpperCase() + typeClean.slice(1));
   }

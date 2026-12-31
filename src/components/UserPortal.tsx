@@ -17,12 +17,14 @@ import { api, formatFileSize, formatRelativeDate, formatRemainingTime, getInitia
 import {
   collectDeviceContext,
   sendCloseBeacon,
+  sendHeartbeat,
   sendTelemetryEvent,
 } from '../lib/telemetry';
 import type { ClientDeviceContext } from '../lib/telemetry';
 import type { PublicVaultConfig, SessionInfo, VaultFile } from '../types';
 import { AppIcon } from './AppIcon';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
+import { VerifiedBadge } from './VerifiedBadge';
 
 interface UserPortalProps {
   config: PublicVaultConfig;
@@ -52,7 +54,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
   const [checkInErr, setCheckInErr] = useState('');
   const [checkInBusy, setCheckInBusy] = useState(false);
 
-  // Telemetry refs (tracks open/close, debounced searches, battery & network)
+  // Telemetry refs (tracks open/close, heartbeat, debounced searches, battery & network)
   const deviceCtxRef = useRef<ClientDeviceContext | null>(null);
   const closeSentRef = useRef(false);
   const lastSearchRef = useRef<{ query: string; at: number }>({ query: '', at: 0 });
@@ -62,46 +64,73 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
     setShowCheckIn(session.reminderDue);
   }, [session.reminderDue]);
 
-  // Record site open & close events with battery % and network info
+  // Record site open, 40s foreground heartbeat, and instant close events with battery % & network
   useEffect(() => {
     if (!isVipUser) return;
     let active = true;
     closeSentRef.current = false;
+    let heartbeatTimer: number | null = null;
+
+    const startHeartbeat = () => {
+      if (heartbeatTimer !== null) return;
+      heartbeatTimer = window.setInterval(() => {
+        if (document.visibilityState === 'visible' && !closeSentRef.current) {
+          void sendHeartbeat();
+        }
+      }, 40_000);
+    };
+
+    const stopHeartbeat = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
 
     void collectDeviceContext().then((ctx) => {
       if (active) deviceCtxRef.current = ctx;
     });
     void sendTelemetryEvent({ type: 'page_open', label: 'Opened vault' });
+    startHeartbeat();
 
     const fireClose = () => {
+      stopHeartbeat();
       if (closeSentRef.current) return;
       closeSentRef.current = true;
       sendCloseBeacon(deviceCtxRef.current, 'Closed vault');
+    };
+
+    const markReturnedOnline = () => {
+      const wasClosed = closeSentRef.current;
+      closeSentRef.current = false;
+      startHeartbeat();
+      void collectDeviceContext().then((ctx) => {
+        if (active) deviceCtxRef.current = ctx;
+      });
+      if (wasClosed) {
+        void sendHeartbeat();
+      }
     };
 
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
         fireClose();
       } else if (document.visibilityState === 'visible') {
-        closeSentRef.current = false;
-        void collectDeviceContext().then((ctx) => {
-          deviceCtxRef.current = ctx;
-        });
+        markReturnedOnline();
       }
     };
 
-    const handlePageShow = () => {
-      closeSentRef.current = false;
-    };
-
     window.addEventListener('pagehide', fireClose);
-    window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('beforeunload', fireClose);
+    window.addEventListener('pageshow', markReturnedOnline);
     document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
       active = false;
+      stopHeartbeat();
       window.removeEventListener('pagehide', fireClose);
-      window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('beforeunload', fireClose);
+      window.removeEventListener('pageshow', markReturnedOnline);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [isVipUser]);
@@ -292,8 +321,9 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
               )}
             </div>
             <div className="min-w-0">
-              <div className="text-sm font-semibold text-[#F2F4F7] truncate max-w-[180px] sm:max-w-[260px]">
-                {session.name}
+              <div className="text-sm font-semibold text-[#F2F4F7] flex items-center gap-1.5 max-w-[190px] sm:max-w-[270px]">
+                <span className="truncate">{session.name}</span>
+                {isVipUser && <VerifiedBadge className="w-4 h-4" />}
               </div>
               <div className="text-[11px] text-[#9CA3AF] tabular-nums truncate">
                 {config.vaultName} · {formatRemainingTime(session.sessionExpiresAt)}
@@ -317,7 +347,10 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
             {menuOpen && (
               <div className="absolute right-0 mt-2 w-60 rounded-xl bg-[#141821] border border-white/12 shadow-2xl py-2 z-40">
                 <div className="px-4 py-2 border-b border-white/8 mb-1">
-                  <div className="text-xs font-medium text-[#F2F4F7] truncate">{session.name}</div>
+                  <div className="text-xs font-medium text-[#F2F4F7] flex items-center gap-1.5">
+                    <span className="truncate">{session.name}</span>
+                    {isVipUser && <VerifiedBadge className="w-3.5 h-3.5" />}
+                  </div>
                   <div className="text-[11px] text-[#9CA3AF] tabular-nums">
                     Session: {formatRemainingTime(session.sessionExpiresAt)}
                   </div>
@@ -472,8 +505,9 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
         <section className="space-y-5">
           <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
             <div>
-              <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#F2F4F7] tracking-tight">
-                Welcome back, {session.name}
+              <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#F2F4F7] tracking-tight flex flex-wrap items-center gap-2">
+                <span>Welcome back, {session.name}</span>
+                {isVipUser && <VerifiedBadge className="w-6 h-6" />}
               </h1>
               <p className="text-sm text-[#9CA3AF] mt-1">
                 {session.greetingNote || config.welcomeSubtitle}

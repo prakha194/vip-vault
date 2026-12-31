@@ -69,6 +69,7 @@ export interface VipUser {
   lastBatteryPercent: number | null;
   lastBatteryCharging: boolean | null;
   lastNetworkLabel: string;
+  lastCarrierLabel: string;
   lastLocationLabel: string;
   searchCount: number;
   clickCount: number;
@@ -110,6 +111,7 @@ export interface AvatarItem {
 export type TelemetryEventType =
   | 'page_open'
   | 'page_close'
+  | 'heartbeat'
   | 'search'
   | 'click'
   | 'download'
@@ -131,6 +133,7 @@ export interface UserTelemetryEvent {
   effectiveType: string;
   downlinkMbps: number | null;
   rttMs: number | null;
+  carrierLabel?: string;
   locationLabel: string;
   userAgentLabel: string;
   createdAt: string;

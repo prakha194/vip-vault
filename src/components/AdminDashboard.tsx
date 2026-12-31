@@ -61,6 +61,7 @@ import type {
 import { AppIcon } from './AppIcon';
 import { FileEditorModal } from './FileEditorModal';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
+import { VerifiedBadge } from './VerifiedBadge';
 
 type AdminTab = 'overview' | 'files' | 'users' | 'avatars' | 'requests' | 'sessions' | 'settings';
 
@@ -196,16 +197,21 @@ export function AdminDashboard({
     }
   }, []);
 
-  const loadUserMetrics = useCallback(async (userId: string) => {
-    setMetricsLoading(true);
-    setMetricsError('');
+  const loadUserMetrics = useCallback(async (userId: string, silent = false) => {
+    if (!silent) {
+      setMetricsLoading(true);
+      setMetricsError('');
+    }
     try {
       const res = await api.getUserMetrics(userId);
       setUserMetrics(res);
+      setMetricsError('');
     } catch (err) {
-      setMetricsError(err instanceof Error ? err.message : 'Could not load user metrics.');
+      if (!silent) {
+        setMetricsError(err instanceof Error ? err.message : 'Could not load user metrics.');
+      }
     } finally {
-      setMetricsLoading(false);
+      if (!silent) setMetricsLoading(false);
     }
   }, []);
 
@@ -220,6 +226,21 @@ export function AdminDashboard({
       setUserMetrics(null);
     }
   }, [selectedUserId, loadUserMetrics]);
+
+  // Real-time auto-refresh for Online/Offline & Last Exited status on VIP Users & Metrics views
+  useEffect(() => {
+    if (tab !== 'users') return;
+    const intervalMs = selectedUserId ? 10_000 : 15_000;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (selectedUserId) {
+        void loadUserMetrics(selectedUserId, true);
+      } else {
+        void loadDashboard();
+      }
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [tab, selectedUserId, loadDashboard, loadUserMetrics]);
 
   useEffect(() => {
     function handleOutside(e: MouseEvent) {
@@ -1166,8 +1187,11 @@ export function AdminDashboard({
                                               )}
                                             </div>
                                             <div className="min-w-0">
-                                              <div className="text-xs font-medium text-[#F2F4F7] truncate">
-                                                {user.name}
+                                              <div className="text-xs font-medium text-[#F2F4F7] flex items-center gap-1">
+                                                <span className="truncate">{user.name}</span>
+                                                {user.status === 'active' && (
+                                                  <VerifiedBadge className="w-3.5 h-3.5" />
+                                                )}
                                               </div>
                                               <div className="text-[10px] text-[#6B7280] truncate">
                                                 {user.status === 'suspended' ? 'Suspended' : allowed ? 'Can view' : 'Hidden'}
@@ -1308,8 +1332,11 @@ export function AdminDashboard({
                             </div>
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-2">
-                                <h2 className="font-display text-xl font-semibold text-[#F2F4F7] truncate">
-                                  {userMetrics.user.name}
+                                <h2 className="font-display text-xl font-semibold text-[#F2F4F7] flex items-center gap-1.5 min-w-0">
+                                  <span className="truncate">{userMetrics.user.name}</span>
+                                  {userMetrics.user.status === 'active' && (
+                                    <VerifiedBadge className="w-5 h-5" />
+                                  )}
                                 </h2>
                                 <span
                                   className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
@@ -1352,10 +1379,14 @@ export function AdminDashboard({
                           <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
                             <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
                               <Clock className="w-3.5 h-3.5 text-[#9CA3AF]" />
-                              Last Closed
+                              Last Exited
                             </div>
                             <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums">
-                              {formatExactTime(userMetrics.user.lastClosedAt)}
+                              {userMetrics.user.isOnline
+                                ? '--'
+                                : formatExactTime(
+                                    userMetrics.user.lastClosedAt || userMetrics.user.lastOnlineAt
+                                  )}
                             </div>
                           </div>
                           <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
@@ -1377,7 +1408,7 @@ export function AdminDashboard({
                           <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
                             <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
                               <Wifi className="w-3.5 h-3.5 text-[#5B8FB9]" />
-                              Network / Location
+                              Carrier / Network
                             </div>
                             <div className="mt-1 font-medium text-[#F2F4F7] truncate">
                               {userMetrics.user.lastNetworkLabel || 'Unavailable'}
@@ -1392,7 +1423,7 @@ export function AdminDashboard({
                         </div>
 
                         <p className="text-[11px] text-[#6B7280] leading-relaxed">
-                          Note: Browsers hide exact SIM carrier names (e.g., Jio/Airtel) for privacy, so network type &amp; speed are logged instead. Battery % is available on supporting browsers (like Android Chrome).
+                          Note: Browsers block APN/SIM slot access for privacy, so carrier/ISP (e.g., Jio, Airtel, Vi, BSNL, or Wi-Fi ISP) is detected via IP lookup without saving raw IP addresses. Battery % is available on supporting browsers (like Android Chrome). Auto-refreshes every 10s.
                         </p>
                       </section>
 
@@ -1523,7 +1554,8 @@ export function AdminDashboard({
                               const netText = formatNetworkLabel(
                                 ev.networkType,
                                 ev.effectiveType,
-                                ev.downlinkMbps
+                                ev.downlinkMbps,
+                                ev.carrierLabel
                               );
                               const batText = formatBatteryLabel(ev.batteryPercent, ev.batteryCharging);
                               return (
@@ -1671,8 +1703,11 @@ export function AdminDashboard({
 
                               <div className="min-w-0">
                                 <div className="flex flex-wrap items-center gap-2">
-                                  <span className="font-semibold text-sm text-[#F2F4F7] truncate">
-                                    {user.name}
+                                  <span className="font-semibold text-sm text-[#F2F4F7] inline-flex items-center gap-1.5 min-w-0">
+                                    <span className="truncate">{user.name}</span>
+                                    {user.status === 'active' && (
+                                      <VerifiedBadge className="w-4 h-4" />
+                                    )}
                                   </span>
                                   <span
                                     className={`text-[11px] font-medium ${
@@ -1747,6 +1782,12 @@ export function AdminDashboard({
                           {/* Inline Device & Last Seen Summary */}
                           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#9CA3AF] tabular-nums border-t border-white/6 pt-2.5">
                             <span>Last seen: {formatRelativeDate(user.lastOnlineAt || user.lastLoginAt)}</span>
+                            <span>
+                              Exited:{' '}
+                              {user.isOnline
+                                ? '--'
+                                : formatExactTime(user.lastClosedAt || user.lastOnlineAt)}
+                            </span>
                             <span>
                               Battery: {formatBatteryLabel(user.lastBatteryPercent, user.lastBatteryCharging)}
                             </span>
@@ -2009,8 +2050,11 @@ export function AdminDashboard({
                                               )}
                                             </div>
                                             <div className="min-w-0">
-                                              <div className="text-xs font-medium text-[#F2F4F7] truncate">
-                                                {user.name}
+                                              <div className="text-xs font-medium text-[#F2F4F7] flex items-center gap-1">
+                                                <span className="truncate">{user.name}</span>
+                                                {user.status === 'active' && (
+                                                  <VerifiedBadge className="w-3.5 h-3.5" />
+                                                )}
                                               </div>
                                               <button
                                                 type="button"
@@ -2165,8 +2209,9 @@ export function AdminDashboard({
                       {data.sessions.map((s) => (
                         <div key={s.id} className="px-5 py-3.5 flex items-center justify-between gap-3">
                           <div className="min-w-0">
-                            <div className="text-xs font-semibold text-[#F2F4F7] truncate">
-                              {s.userName}
+                            <div className="text-xs font-semibold text-[#F2F4F7] flex items-center gap-1">
+                              <span className="truncate">{s.userName}</span>
+                              {s.role === 'user' && <VerifiedBadge className="w-3.5 h-3.5" />}
                             </div>
                             <div className="text-[11px] text-[#9CA3AF] tabular-nums">
                               {s.userAgentLabel} · {formatRemainingTime(s.expiresAt)}

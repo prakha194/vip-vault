@@ -105,7 +105,7 @@ const COL_TELEMETRY = 'telemetry'; // Subcollection under vaultUsers/{userId}/te
 
 const SESSION_COOKIE = 'kv_session';
 const DAY_MS = 24 * 60 * 60 * 1000;
-const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+const ONLINE_WINDOW_MS = 90 * 1000; // 90s window paired with 40s foreground heartbeat
 const MAX_INLINE_ICON_BYTES = 400 * 1024; // 400 KB fits safely inside a 1 MB Firestore doc
 const MAX_INLINE_ICON_DATA_URL_LEN = 580_000;
 const AVATAR_COLORS = ['#CFA35B', '#5B8FB9', '#6B9E78', '#A67C6D', '#8C7BAE', '#5A9B9B'];
@@ -165,6 +165,7 @@ interface UserRecord {
   lastBatteryPercent?: number | null;
   lastBatteryCharging?: boolean | null;
   lastNetworkLabel?: string;
+  lastCarrierLabel?: string;
   lastLocationLabel?: string;
   searchCount?: number;
   clickCount?: number;
@@ -205,6 +206,7 @@ interface AvatarRecord {
 type TelemetryEventType =
   | 'page_open'
   | 'page_close'
+  | 'heartbeat'
   | 'search'
   | 'click'
   | 'download'
@@ -226,6 +228,7 @@ interface TelemetryRecord {
   effectiveType: string;
   downlinkMbps: number | null;
   rttMs: number | null;
+  carrierLabel?: string;
   locationLabel: string;
   userAgentLabel: string;
   createdAt: string;
@@ -781,11 +784,15 @@ function isSafeAvatarUrl(raw: string): boolean {
 function formatNetworkLabel(
   networkType: string,
   effectiveType: string,
-  downlinkMbps: number | null
+  downlinkMbps: number | null,
+  carrierLabel?: string
 ): string {
   const typeClean = networkType.trim();
   const effClean = effectiveType.trim().toUpperCase();
   const parts: string[] = [];
+  if (carrierLabel && carrierLabel.trim()) {
+    parts.push(carrierLabel.trim());
+  }
   if (typeClean && typeClean !== 'unknown') {
     parts.push(typeClean.charAt(0).toUpperCase() + typeClean.slice(1));
   }
@@ -818,6 +825,123 @@ function getVercelLocationLabel(req: Request): string {
   const country = decode(rawCountry);
   const parts = [city, region, country].filter(Boolean);
   return parts.join(', ').slice(0, 100);
+}
+
+// Transient in-memory IP -> carrier/ISP cache (1 hour TTL). Raw IPs are NEVER written to Firestore.
+const carrierCache = new Map<string, { label: string; expiresAt: number }>();
+
+function getClientIp(req: Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  const raw =
+    (typeof xff === 'string' ? xff.split(',')[0] : Array.isArray(xff) ? xff[0] : '') ||
+    (typeof req.headers['x-real-ip'] === 'string' ? req.headers['x-real-ip'] : '') ||
+    req.socket.remoteAddress ||
+    '';
+  return raw.trim().replace(/^::ffff:/i, '');
+}
+
+function isPrivateOrLocalIp(ip: string): boolean {
+  if (!ip || ip === '::1' || ip === 'localhost') return true;
+  if (
+    ip.startsWith('127.') ||
+    ip.startsWith('10.') ||
+    ip.startsWith('192.168.') ||
+    ip.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ||
+    ip.startsWith('fc') ||
+    ip.startsWith('fd') ||
+    ip.startsWith('fe80:')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeCarrierName(raw: string): string {
+  const cleaned = raw.replace(/^AS\d+\s+/i, '').trim();
+  if (!cleaned) return '';
+  const lower = cleaned.toLowerCase();
+  if (lower.includes('reliance jio') || /\bjio\b/.test(lower)) {
+    return lower.includes('fiber') || lower.includes('broadband') ? 'JioFiber' : 'Jio';
+  }
+  if (lower.includes('bharti airtel') || /\bairtel\b/.test(lower)) {
+    return lower.includes('broadband') || lower.includes('telemedia') ? 'Airtel Broadband' : 'Airtel';
+  }
+  if (lower.includes('vodafone idea') || /\bvodafone\b/.test(lower) || /\bidea cellular\b/.test(lower)) {
+    return 'Vi';
+  }
+  if (lower.includes('bsnl') || lower.includes('bharat sanchar')) {
+    return 'BSNL';
+  }
+  if (lower.includes('mtnl') || lower.includes('mahanagar telephone')) {
+    return 'MTNL';
+  }
+  if (lower.includes('act fibernet') || lower.includes('atria convergence')) {
+    return 'ACT Fibernet';
+  }
+  if (lower.includes('hathway')) return 'Hathway';
+  if (lower.includes('excitel')) return 'Excitel';
+  if (lower.includes('tikona')) return 'Tikona';
+  if (lower.includes('you broadband')) return 'YOU Broadband';
+  return cleaned.slice(0, 40);
+}
+
+async function resolveCarrierFromReq(req: Request): Promise<string> {
+  const ip = getClientIp(req);
+  if (isPrivateOrLocalIp(ip)) return '';
+
+  const now = Date.now();
+  const cached = carrierCache.get(ip);
+  if (cached && cached.expiresAt > now) {
+    return cached.label;
+  }
+
+  let detected = '';
+  // Primary: ipwho.is (HTTPS, no key, returns connection.isp/org)
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1800);
+    const res = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (res.ok) {
+      const json = (await res.json()) as {
+        success?: boolean;
+        connection?: { isp?: string; org?: string };
+      };
+      if (json.success !== false) {
+        detected = normalizeCarrierName(json.connection?.isp || json.connection?.org || '');
+      }
+    }
+  } catch {
+    // Fall through to secondary provider
+  }
+
+  // Fallback: get.geojs.io (HTTPS, free, returns organization_name)
+  if (!detected) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1500);
+      const res = await fetch(`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`, {
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const json = (await res.json()) as { organization_name?: string; organization?: string };
+        detected = normalizeCarrierName(json.organization_name || json.organization || '');
+      }
+    } catch {
+      // Best-effort only
+    }
+  }
+
+  if (carrierCache.size > 500) {
+    carrierCache.clear();
+  }
+  carrierCache.set(ip, {
+    label: detected,
+    expiresAt: now + (detected ? 60 * 60 * 1000 : 10 * 60 * 1000),
+  });
+  return detected;
 }
 
 function sanitizeDownloadFilename(name: string): string {
@@ -1107,6 +1231,7 @@ function serializeUserForAdmin(user: UserRecord, activeSessions: SessionRecord[]
     lastBatteryPercent: user.lastBatteryPercent ?? null,
     lastBatteryCharging: user.lastBatteryCharging ?? null,
     lastNetworkLabel: user.lastNetworkLabel || '',
+    lastCarrierLabel: user.lastCarrierLabel || '',
     lastLocationLabel: user.lastLocationLabel || '',
     searchCount: user.searchCount || 0,
     clickCount: user.clickCount || 0,
@@ -1710,6 +1835,7 @@ app.get(
 const ALLOWED_TELEMETRY_TYPES = new Set<TelemetryEventType>([
   'page_open',
   'page_close',
+  'heartbeat',
   'search',
   'click',
   'download',
@@ -1718,7 +1844,7 @@ const ALLOWED_TELEMETRY_TYPES = new Set<TelemetryEventType>([
   'checkin',
 ]);
 
-// Track VIP user telemetry (searches, site open/close, clicks, battery %, network info)
+// Track VIP user telemetry (searches, site open/close, heartbeat, clicks, battery %, network + IP carrier/ISP)
 app.post(
   '/api/telemetry',
   requireAuth,
@@ -1770,8 +1896,54 @@ app.post(
         : null;
 
     const locationLabel = getVercelLocationLabel(req);
+    // Keep page_close ultra-fast by reusing last known carrier; resolve fresh (cached 1h) on active events
+    const carrierLabel =
+      type === 'page_close' ? user.lastCarrierLabel || '' : await resolveCarrierFromReq(req);
     const userAgentLabel = parseUserAgentLabel(req.headers['user-agent']);
     const nowIso = new Date().toISOString();
+
+    // Update lightweight summary on the user doc so dashboard renders with zero extra collection scans
+    if (type === 'page_close') {
+      user.lastClosedAt = nowIso;
+    } else {
+      user.lastOnlineAt = nowIso;
+      user.lastClosedAt = null;
+    }
+    if (batteryPercent !== null) {
+      user.lastBatteryPercent = batteryPercent;
+      user.lastBatteryCharging = batteryCharging;
+    }
+    if (carrierLabel) {
+      user.lastCarrierLabel = carrierLabel;
+    }
+    const netLabel = formatNetworkLabel(
+      networkType,
+      effectiveType,
+      downlinkMbps,
+      carrierLabel || user.lastCarrierLabel || ''
+    );
+    if (netLabel !== 'Unavailable') {
+      user.lastNetworkLabel = netLabel;
+    }
+    if (locationLabel) {
+      user.lastLocationLabel = locationLabel;
+    }
+
+    // Heartbeat only refreshes live online status, battery, and network — avoids noisy timeline entries
+    if (type === 'heartbeat') {
+      await saveUser(user);
+      res.json({ ok: true });
+      return;
+    }
+
+    if (type === 'search' && query) {
+      user.searchCount = (user.searchCount || 0) + 1;
+      const existing = Array.isArray(user.recentSearches) ? user.recentSearches : [];
+      const deduped = [query, ...existing.filter((q) => q.toLowerCase() !== query.toLowerCase())];
+      user.recentSearches = deduped.slice(0, 5);
+    } else if (type === 'click' || type === 'download' || type === 'category') {
+      user.clickCount = (user.clickCount || 0) + 1;
+    }
 
     const record: TelemetryRecord = {
       id: `${Date.now().toString(36)}-${crypto.randomBytes(5).toString('hex')}`,
@@ -1787,36 +1959,11 @@ app.post(
       effectiveType,
       downlinkMbps,
       rttMs,
+      ...(carrierLabel ? { carrierLabel } : {}),
       locationLabel,
       userAgentLabel,
       createdAt: nowIso,
     };
-
-    // Update lightweight summary on the user doc so dashboard renders with zero extra collection scans
-    if (type === 'page_close') {
-      user.lastClosedAt = nowIso;
-    } else {
-      user.lastOnlineAt = nowIso;
-    }
-    if (batteryPercent !== null) {
-      user.lastBatteryPercent = batteryPercent;
-      user.lastBatteryCharging = batteryCharging;
-    }
-    const netLabel = formatNetworkLabel(networkType, effectiveType, downlinkMbps);
-    if (netLabel !== 'Unavailable') {
-      user.lastNetworkLabel = netLabel;
-    }
-    if (locationLabel) {
-      user.lastLocationLabel = locationLabel;
-    }
-    if (type === 'search' && query) {
-      user.searchCount = (user.searchCount || 0) + 1;
-      const existing = Array.isArray(user.recentSearches) ? user.recentSearches : [];
-      const deduped = [query, ...existing.filter((q) => q.toLowerCase() !== query.toLowerCase())];
-      user.recentSearches = deduped.slice(0, 5);
-    } else if (type === 'click' || type === 'download' || type === 'category') {
-      user.clickCount = (user.clickCount || 0) + 1;
-    }
 
     await Promise.all([addTelemetryEvent(record), saveUser(user)]);
     res.json({ ok: true });
@@ -2191,6 +2338,7 @@ app.post(
       lastBatteryPercent: null,
       lastBatteryCharging: null,
       lastNetworkLabel: '',
+      lastCarrierLabel: '',
       lastLocationLabel: '',
       searchCount: 0,
       clickCount: 0,
@@ -2418,6 +2566,7 @@ app.delete(
     user.lastBatteryPercent = null;
     user.lastBatteryCharging = null;
     user.lastNetworkLabel = '';
+    user.lastCarrierLabel = '';
     await Promise.all([
       saveUser(user),
       addActivity('user', meta.admin?.name || 'Admin', `Cleared activity metrics for "${user.name}".`),
