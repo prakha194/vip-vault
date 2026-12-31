@@ -1,51 +1,110 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
-import { getApps, initializeApp as initAdminApp } from 'firebase-admin/app';
+import { cert, getApps, initializeApp as initAdminApp } from 'firebase-admin/app';
+import type { ServiceAccount } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import { FieldValue, getFirestore } from 'firebase-admin/firestore';
+import type { Firestore } from 'firebase-admin/firestore';
 import multer from 'multer';
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, '..');
-// Vercel serverless functions can only write inside /tmp
-const DATA_DIR = process.env.VERCEL ? path.resolve('/tmp', 'vault-data') : path.resolve(ROOT_DIR, 'data');
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const ROOT_DIR = process.cwd();
+const DATA_DIR = path.resolve(ROOT_DIR, 'data');
 const STORE_PATH = path.resolve(DATA_DIR, 'vault_store.json');
 const UPLOAD_APK_DIR = path.resolve(DATA_DIR, 'uploads');
 const UPLOAD_ICON_DIR = path.resolve(DATA_DIR, 'icons');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(UPLOAD_APK_DIR, { recursive: true });
-fs.mkdirSync(UPLOAD_ICON_DIR, { recursive: true });
-
-// Load Firebase projectId (no IAM required for verifyIdToken)
-let firebaseProjectId = process.env.FIREBASE_PROJECT_ID || '';
+// Load non-secret Firebase identifiers from firebase-applet-config.json (with env overrides)
+let firebaseProjectId = process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0836088530';
+let firestoreDatabaseId =
+  process.env.FIREBASE_DATABASE_ID || 'ai-studio-d8306a16-d6dc-42fa-9f06-d37fb3b7bf0e';
 try {
   const cfgPath = path.resolve(ROOT_DIR, 'firebase-applet-config.json');
   if (fs.existsSync(cfgPath)) {
     const rawCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    if (typeof rawCfg.projectId === 'string' && rawCfg.projectId && rawCfg.projectId !== 'remixed-project-id') {
+    if (
+      !process.env.FIREBASE_PROJECT_ID &&
+      typeof rawCfg.projectId === 'string' &&
+      rawCfg.projectId &&
+      rawCfg.projectId !== 'remixed-project-id'
+    ) {
       firebaseProjectId = rawCfg.projectId;
+    }
+    if (
+      !process.env.FIREBASE_DATABASE_ID &&
+      typeof rawCfg.firestoreDatabaseId === 'string' &&
+      rawCfg.firestoreDatabaseId
+    ) {
+      firestoreDatabaseId = rawCfg.firestoreDatabaseId;
     }
   }
 } catch (err) {
   console.error('Could not read firebase-applet-config.json:', err);
 }
 
+function parseServiceAccountFromEnv(): ServiceAccount | null {
+  const raw = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!raw) return null;
+  try {
+    const decoded = raw.startsWith('{') ? raw : Buffer.from(raw, 'base64').toString('utf8');
+    const parsed = JSON.parse(decoded) as Record<string, unknown>;
+    if (typeof parsed.private_key === 'string') {
+      parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+    }
+    if (typeof parsed.project_id === 'string' && parsed.project_id) {
+      firebaseProjectId = parsed.project_id;
+    }
+    return parsed as ServiceAccount;
+  } catch (err) {
+    console.error('Invalid FIREBASE_SERVICE_ACCOUNT_JSON env var:', err);
+    return null;
+  }
+}
+
+const serviceAccount = parseServiceAccountFromEnv();
 const adminApp =
   getApps().length > 0
     ? getApps()[0]
-    : initAdminApp(firebaseProjectId ? { projectId: firebaseProjectId } : undefined);
+    : serviceAccount
+      ? initAdminApp({ credential: cert(serviceAccount), projectId: firebaseProjectId })
+      : initAdminApp(firebaseProjectId ? { projectId: firebaseProjectId } : undefined);
+
 const adminAuth = getAdminAuth(adminApp);
+
+const USE_FIRESTORE = Boolean(serviceAccount || process.env.GOOGLE_APPLICATION_CREDENTIALS);
+let firestoreDb: Firestore | null = null;
+if (USE_FIRESTORE) {
+  firestoreDb = getFirestore(adminApp, firestoreDatabaseId);
+  try {
+    firestoreDb.settings({ ignoreUndefinedProperties: true });
+  } catch {
+    // Already initialized in a warm serverless instance
+  }
+} else if (!IS_VERCEL) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(UPLOAD_APK_DIR, { recursive: true });
+  fs.mkdirSync(UPLOAD_ICON_DIR, { recursive: true });
+}
+
+// Private Firestore collections (blocked from direct browser access by firestore.rules default-deny)
+const COL_META = 'vaultMeta';
+const DOC_STATE = 'state';
+const COL_USERS = 'vaultUsers';
+const COL_FILES = 'vaultFiles';
+const COL_SIGNUPS = 'vaultSignupRequests';
+const COL_SESSIONS = 'vaultSessions';
+const COL_ACTIVITY = 'vaultActivity';
 
 const SESSION_COOKIE = 'kv_session';
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_INLINE_ICON_BYTES = 400 * 1024; // 400 KB fits safely inside a 1 MB Firestore doc
+const MAX_INLINE_ICON_DATA_URL_LEN = 580_000;
 const AVATAR_COLORS = ['#CFA35B', '#5B8FB9', '#6B9E78', '#A67C6D', '#8C7BAE', '#5A9B9B'];
 const BUILTIN_ICON_PATHS = [
   '/src/assets/images/apk_icon_utility_1798656199468.jpg',
@@ -72,6 +131,11 @@ interface SettingsRecord {
   reminderIntervalDays: number;
   defaultSessionDays: number;
   allowSignups: boolean;
+}
+
+interface MetaState {
+  admin: AdminRecord | null;
+  settings: SettingsRecord;
 }
 
 interface UserRecord {
@@ -154,82 +218,25 @@ interface VaultStore {
   activityLogs: ActivityRecord[];
 }
 
+function defaultSettings(): SettingsRecord {
+  return {
+    vaultName: 'Keystone Vault',
+    welcomeSubtitle: 'Private member releases curated and controlled by the vault owner.',
+    signupNotice:
+      'Please share your real identity so we can verify your request — without it, getting VIP access is hard 🤗',
+    reminderIntervalDays: 7,
+    defaultSessionDays: 7,
+    allowSignups: true,
+  };
+}
+
 function createInitialStore(): VaultStore {
   const now = new Date().toISOString();
   return {
     admin: null,
-    settings: {
-      vaultName: 'Keystone Vault',
-      welcomeSubtitle: 'Private member releases curated and controlled by the vault owner.',
-      signupNotice:
-        'Please share your real identity so we can verify your request — without it, getting VIP access is hard 🤗',
-      reminderIntervalDays: 7,
-      defaultSessionDays: 7,
-      allowSignups: true,
-    },
+    settings: defaultSettings(),
     users: [],
-    files: [
-      {
-        id: 'file-keystone-suite',
-        name: 'Keystone Companion',
-        version: '2.4.1',
-        category: 'Utility',
-        description:
-          'Core VIP launcher and encrypted configuration helper for Android devices. Attach your APK file or external link anytime from Edit.',
-        iconUrl: BUILTIN_ICON_PATHS[0],
-        storedIconName: '',
-        externalUrl: '',
-        directFileName: '',
-        directFileSize: 0,
-        storedFileName: '',
-        accessMode: 'all_except',
-        hiddenFromUserIds: [],
-        allowedUserIds: [],
-        downloadCount: 0,
-        publishedAt: now,
-        updatedAt: now,
-      },
-      {
-        id: 'file-prism-player',
-        name: 'Prism Media Hub',
-        version: '1.9.0',
-        category: 'Media',
-        description:
-          'Lightweight high-bitrate streaming and offline playback build prepared for approved members.',
-        iconUrl: BUILTIN_ICON_PATHS[1],
-        storedIconName: '',
-        externalUrl: '',
-        directFileName: '',
-        directFileSize: 0,
-        storedFileName: '',
-        accessMode: 'all_except',
-        hiddenFromUserIds: [],
-        allowedUserIds: [],
-        downloadCount: 0,
-        publishedAt: now,
-        updatedAt: now,
-      },
-      {
-        id: 'file-orbit-tunnel',
-        name: 'Orbit Shield',
-        version: '3.1.2',
-        category: 'Network',
-        description:
-          'Private network profile manager with custom DNS presets and split routing.',
-        iconUrl: BUILTIN_ICON_PATHS[2],
-        storedIconName: '',
-        externalUrl: '',
-        directFileName: '',
-        directFileSize: 0,
-        storedFileName: '',
-        accessMode: 'all_except',
-        hiddenFromUserIds: [],
-        allowedUserIds: [],
-        downloadCount: 0,
-        publishedAt: now,
-        updatedAt: now,
-      },
-    ],
+    files: [],
     signupRequests: [],
     sessions: [],
     activityLogs: [
@@ -244,7 +251,8 @@ function createInitialStore(): VaultStore {
   };
 }
 
-function loadStore(): VaultStore {
+// Local JSON file storage (used only in local dev when FIREBASE_SERVICE_ACCOUNT_JSON is not set)
+function loadLocalStore(): VaultStore {
   try {
     if (fs.existsSync(STORE_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
@@ -253,53 +261,312 @@ function loadStore(): VaultStore {
         admin: parsed.admin ?? null,
         settings: { ...fallback.settings, ...(parsed.settings || {}) },
         users: Array.isArray(parsed.users) ? parsed.users : [],
-        files: Array.isArray(parsed.files) ? parsed.files : fallback.files,
+        files: Array.isArray(parsed.files) ? parsed.files : [],
         signupRequests: Array.isArray(parsed.signupRequests) ? parsed.signupRequests : [],
         sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
         activityLogs: Array.isArray(parsed.activityLogs) ? parsed.activityLogs : [],
       };
     }
   } catch (err) {
-    console.error('Failed to read vault store, creating fresh store:', err);
+    console.error('Failed to read local vault store:', err);
   }
   const fresh = createInitialStore();
-  saveStore(fresh);
+  saveLocalStore(fresh);
   return fresh;
 }
 
-function saveStore(store: VaultStore): void {
+function saveLocalStore(next: VaultStore): void {
   const tmpPath = `${STORE_PATH}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
+  fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), 'utf8');
   fs.renameSync(tmpPath, STORE_PATH);
 }
 
-let store: VaultStore = loadStore();
+let localStore: VaultStore | null = !USE_FIRESTORE && !IS_VERCEL ? loadLocalStore() : null;
 
-function logActivity(
+// ======================== UNIFIED STORAGE LAYER ========================
+
+async function getMeta(): Promise<MetaState> {
+  if (firestoreDb) {
+    const ref = firestoreDb.collection(COL_META).doc(DOC_STATE);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      const initial: MetaState = { admin: null, settings: defaultSettings() };
+      await ref.set(initial);
+      await addActivity(
+        'security',
+        'System',
+        'Vault initialized in Firestore. First verified Google sign-in will lock admin ownership.'
+      );
+      return initial;
+    }
+    const data = snap.data() as Partial<MetaState>;
+    return {
+      admin: data.admin ?? null,
+      settings: { ...defaultSettings(), ...(data.settings || {}) },
+    };
+  }
+  return { admin: localStore!.admin, settings: localStore!.settings };
+}
+
+async function saveMeta(meta: MetaState): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_META).doc(DOC_STATE).set(meta);
+    return;
+  }
+  localStore!.admin = meta.admin;
+  localStore!.settings = meta.settings;
+  saveLocalStore(localStore!);
+}
+
+async function listUsers(): Promise<UserRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_USERS).get();
+    return snap.docs
+      .map((d) => d.data() as UserRecord)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+  return localStore!.users;
+}
+
+async function getUserById(id: string): Promise<UserRecord | null> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_USERS).doc(id).get();
+    return snap.exists ? (snap.data() as UserRecord) : null;
+  }
+  return localStore!.users.find((u) => u.id === id) || null;
+}
+
+async function saveUser(user: UserRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_USERS).doc(user.id).set(user);
+    return;
+  }
+  const idx = localStore!.users.findIndex((u) => u.id === user.id);
+  if (idx === -1) localStore!.users.unshift(user);
+  else localStore!.users[idx] = user;
+  saveLocalStore(localStore!);
+}
+
+async function removeUser(id: string): Promise<UserRecord | null> {
+  if (firestoreDb) {
+    const ref = firestoreDb.collection(COL_USERS).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return null;
+    const removed = snap.data() as UserRecord;
+    await ref.delete();
+    return removed;
+  }
+  const idx = localStore!.users.findIndex((u) => u.id === id);
+  if (idx === -1) return null;
+  const [removed] = localStore!.users.splice(idx, 1);
+  saveLocalStore(localStore!);
+  return removed;
+}
+
+async function listFiles(): Promise<FileRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_FILES).get();
+    return snap.docs
+      .map((d) => d.data() as FileRecord)
+      .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
+  }
+  return localStore!.files;
+}
+
+async function getFileById(id: string): Promise<FileRecord | null> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_FILES).doc(id).get();
+    return snap.exists ? (snap.data() as FileRecord) : null;
+  }
+  return localStore!.files.find((f) => f.id === id) || null;
+}
+
+async function saveFile(file: FileRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_FILES).doc(file.id).set(file);
+    return;
+  }
+  const idx = localStore!.files.findIndex((f) => f.id === file.id);
+  if (idx === -1) localStore!.files.unshift(file);
+  else localStore!.files[idx] = file;
+  saveLocalStore(localStore!);
+}
+
+async function removeFile(id: string): Promise<FileRecord | null> {
+  if (firestoreDb) {
+    const ref = firestoreDb.collection(COL_FILES).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return null;
+    const removed = snap.data() as FileRecord;
+    await ref.delete();
+    return removed;
+  }
+  const idx = localStore!.files.findIndex((f) => f.id === id);
+  if (idx === -1) return null;
+  const [removed] = localStore!.files.splice(idx, 1);
+  saveLocalStore(localStore!);
+  return removed;
+}
+
+async function listSignupRequests(): Promise<SignupRequestRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_SIGNUPS).get();
+    return snap.docs
+      .map((d) => d.data() as SignupRequestRecord)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+  return localStore!.signupRequests;
+}
+
+async function getSignupRequestById(id: string): Promise<SignupRequestRecord | null> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_SIGNUPS).doc(id).get();
+    return snap.exists ? (snap.data() as SignupRequestRecord) : null;
+  }
+  return localStore!.signupRequests.find((r) => r.id === id) || null;
+}
+
+async function saveSignupRequest(reqRecord: SignupRequestRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_SIGNUPS).doc(reqRecord.id).set(reqRecord);
+    return;
+  }
+  const idx = localStore!.signupRequests.findIndex((r) => r.id === reqRecord.id);
+  if (idx === -1) localStore!.signupRequests.unshift(reqRecord);
+  else localStore!.signupRequests[idx] = reqRecord;
+  if (localStore!.signupRequests.length > 300) {
+    localStore!.signupRequests = localStore!.signupRequests.slice(0, 300);
+  }
+  saveLocalStore(localStore!);
+}
+
+async function listSessions(): Promise<SessionRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_SESSIONS).get();
+    return snap.docs
+      .map((d) => d.data() as SessionRecord)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+  return localStore!.sessions;
+}
+
+async function findSessionByTokenHash(digest: string): Promise<SessionRecord | null> {
+  if (firestoreDb) {
+    const snap = await firestoreDb
+      .collection(COL_SESSIONS)
+      .where('tokenHash', '==', digest)
+      .limit(1)
+      .get();
+    return snap.empty ? null : (snap.docs[0].data() as SessionRecord);
+  }
+  return localStore!.sessions.find((s) => s.tokenHash === digest) || null;
+}
+
+async function saveSession(session: SessionRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_SESSIONS).doc(session.id).set(session);
+    return;
+  }
+  const idx = localStore!.sessions.findIndex((s) => s.id === session.id);
+  if (idx === -1) localStore!.sessions.unshift(session);
+  else localStore!.sessions[idx] = session;
+  if (localStore!.sessions.length > 200) {
+    localStore!.sessions = localStore!.sessions.slice(0, 200);
+  }
+  saveLocalStore(localStore!);
+}
+
+async function deleteSessionById(id: string): Promise<boolean> {
+  if (firestoreDb) {
+    const ref = firestoreDb.collection(COL_SESSIONS).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return false;
+    await ref.delete();
+    return true;
+  }
+  const before = localStore!.sessions.length;
+  localStore!.sessions = localStore!.sessions.filter((s) => s.id !== id);
+  if (localStore!.sessions.length === before) return false;
+  saveLocalStore(localStore!);
+  return true;
+}
+
+async function deleteSessionsMatching(predicate: (s: SessionRecord) => boolean): Promise<void> {
+  if (firestoreDb) {
+    const sessions = await listSessions();
+    const toDelete = sessions.filter(predicate);
+    if (toDelete.length === 0) return;
+    const batch = firestoreDb.batch();
+    for (const s of toDelete) {
+      batch.delete(firestoreDb.collection(COL_SESSIONS).doc(s.id));
+    }
+    await batch.commit();
+    return;
+  }
+  localStore!.sessions = localStore!.sessions.filter((s) => !predicate(s));
+  saveLocalStore(localStore!);
+}
+
+async function listActivityLogs(limit = 80): Promise<ActivityRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb
+      .collection(COL_ACTIVITY)
+      .orderBy('createdAt', 'desc')
+      .limit(limit)
+      .get();
+    return snap.docs.map((d) => d.data() as ActivityRecord);
+  }
+  return localStore!.activityLogs.slice(0, limit);
+}
+
+async function addActivity(
   type: ActivityRecord['type'],
   actor: string,
   message: string
-): void {
-  store.activityLogs.unshift({
+): Promise<void> {
+  const entry: ActivityRecord = {
     id: crypto.randomUUID(),
     type,
     actor: actor.slice(0, 80),
     message: message.slice(0, 240),
     createdAt: new Date().toISOString(),
-  });
-  if (store.activityLogs.length > 200) {
-    store.activityLogs = store.activityLogs.slice(0, 200);
+  };
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_ACTIVITY).doc(entry.id).set(entry);
+    return;
   }
+  localStore!.activityLogs.unshift(entry);
+  if (localStore!.activityLogs.length > 200) {
+    localStore!.activityLogs = localStore!.activityLogs.slice(0, 200);
+  }
+  saveLocalStore(localStore!);
 }
 
-function pruneExpiredSessions(): void {
-  const now = Date.now();
-  const before = store.sessions.length;
-  store.sessions = store.sessions.filter((s) => new Date(s.expiresAt).getTime() > now);
-  if (store.sessions.length !== before) {
-    saveStore(store);
+async function incrementDownloadCounters(file: FileRecord, user?: UserRecord): Promise<number> {
+  const nextCount = (file.downloadCount || 0) + 1;
+  if (firestoreDb) {
+    const batch = firestoreDb.batch();
+    batch.update(firestoreDb.collection(COL_FILES).doc(file.id), {
+      downloadCount: FieldValue.increment(1),
+    });
+    if (user) {
+      batch.update(firestoreDb.collection(COL_USERS).doc(user.id), {
+        totalDownloads: FieldValue.increment(1),
+      });
+    }
+    await batch.commit();
+    return nextCount;
   }
+  file.downloadCount = nextCount;
+  await saveFile(file);
+  if (user) {
+    user.totalDownloads = (user.totalDownloads || 0) + 1;
+    await saveUser(user);
+  }
+  return nextCount;
 }
+
+// ======================== CRYPTO & HELPERS ========================
 
 function hashPassword(password: string, existingSalt?: string): { hash: string; salt: string } {
   const salt = existingSalt || crypto.randomBytes(16).toString('hex');
@@ -339,6 +606,9 @@ function isSafeIconUrl(raw: string): boolean {
   if (!trimmed) return true;
   if (trimmed.startsWith('/api/icons/') || trimmed.startsWith('/src/assets/images/')) {
     return !trimmed.includes('..');
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed.length <= MAX_INLINE_ICON_DATA_URL_LEN;
   }
   return isSafeHttpUrl(trimmed);
 }
@@ -410,7 +680,12 @@ function setSessionCookie(req: Request, res: Response, token: string, maxAgeDays
     `Max-Age=${maxAge}`,
   ];
   if (isHttpsRequest(req)) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
+    // Use SameSite=Lax on Vercel same-origin deploys so Android browsers reliably persist the cookie
+    if (IS_VERCEL) {
+      parts.push('Secure', 'SameSite=Lax');
+    } else {
+      parts.push('Secure', 'SameSite=None', 'Partitioned');
+    }
   } else {
     parts.push('SameSite=Lax');
   }
@@ -420,47 +695,67 @@ function setSessionCookie(req: Request, res: Response, token: string, maxAgeDays
 function clearSessionCookie(req: Request, res: Response): void {
   const parts = [`${SESSION_COOKIE}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
   if (isHttpsRequest(req)) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
+    if (IS_VERCEL) {
+      parts.push('Secure', 'SameSite=Lax');
+    } else {
+      parts.push('Secure', 'SameSite=None', 'Partitioned');
+    }
   } else {
     parts.push('SameSite=Lax');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
-function getAuthenticatedSession(req: Request): {
+interface AuthContext {
   session: SessionRecord;
+  meta: MetaState;
   user?: UserRecord;
-} | null {
-  pruneExpiredSessions();
+}
+
+async function getAuthenticatedSession(req: Request): Promise<AuthContext | null> {
   const cookies = parseCookies(req);
   const rawToken = cookies[SESSION_COOKIE];
   if (!rawToken || rawToken.length < 20) return null;
+
   const digest = hashToken(rawToken);
-  const session = store.sessions.find((s) => s.tokenHash === digest);
+  const session = await findSessionByTokenHash(digest);
   if (!session) return null;
+
   if (new Date(session.expiresAt).getTime() <= Date.now()) {
-    store.sessions = store.sessions.filter((s) => s.id !== session.id);
-    saveStore(store);
+    await deleteSessionById(session.id);
     return null;
   }
+
+  const nowMs = Date.now();
+  const lastSeenMs = new Date(session.lastSeenAt || 0).getTime();
+  const shouldTouchSession = nowMs - lastSeenMs > 5 * 60 * 1000;
+
+  const meta = await getMeta();
   if (session.role === 'admin') {
-    if (!store.admin || store.admin.uid !== session.userId) return null;
-    session.lastSeenAt = new Date().toISOString();
-    return { session };
+    if (!meta.admin || meta.admin.uid !== session.userId) return null;
+    if (shouldTouchSession) {
+      session.lastSeenAt = new Date(nowMs).toISOString();
+      await saveSession(session).catch(() => {});
+    }
+    return { session, meta };
   }
-  const user = store.users.find((u) => u.id === session.userId);
+
+  const user = await getUserById(session.userId);
   if (!user || user.status !== 'active') return null;
-  session.lastSeenAt = new Date().toISOString();
-  return { session, user };
+  if (shouldTouchSession) {
+    session.lastSeenAt = new Date(nowMs).toISOString();
+    await saveSession(session).catch(() => {});
+  }
+  return { session, meta, user };
 }
 
-function createSession(
+async function createSession(
   req: Request,
   res: Response,
   role: 'admin' | 'user',
   userId: string,
   days: number
-): SessionRecord {
+): Promise<SessionRecord> {
   const token = crypto.randomBytes(32).toString('base64url');
   const now = new Date();
   const expires = new Date(now.getTime() + days * DAY_MS);
@@ -474,10 +769,7 @@ function createSession(
     lastSeenAt: now.toISOString(),
     userAgentLabel: parseUserAgentLabel(req.headers['user-agent']),
   };
-  store.sessions.unshift(record);
-  if (store.sessions.length > 200) {
-    store.sessions = store.sessions.slice(0, 200);
-  }
+  await saveSession(record);
   setSessionCookie(req, res, token, days);
   return record;
 }
@@ -493,8 +785,6 @@ function isReminderDue(
     return false;
   }
   if (!lastReminderAt) {
-    // If admin manually cleared lastReminderAt, trigger reminder immediately;
-    // otherwise check elapsed time since referenceStart.
     if (lastReminderAt === null) return true;
     const elapsed = now - new Date(referenceStart).getTime();
     return elapsed >= Math.max(1, intervalDays) * DAY_MS;
@@ -503,13 +793,19 @@ function isReminderDue(
   return elapsed >= Math.max(1, intervalDays) * DAY_MS;
 }
 
-function isPasscodeTaken(passcode: string, excludeUserId?: string, excludeAdmin = false): boolean {
-  if (!excludeAdmin && store.admin?.passwordHash && store.admin?.passwordSalt) {
-    if (verifyPassword(passcode, store.admin.passwordHash, store.admin.passwordSalt)) {
+function isPasscodeTakenInData(
+  admin: AdminRecord | null,
+  users: UserRecord[],
+  passcode: string,
+  excludeUserId?: string,
+  excludeAdmin = false
+): boolean {
+  if (!excludeAdmin && admin?.passwordHash && admin?.passwordSalt) {
+    if (verifyPassword(passcode, admin.passwordHash, admin.passwordSalt)) {
       return true;
     }
   }
-  for (const user of store.users) {
+  for (const user of users) {
     if (excludeUserId && user.id === excludeUserId) continue;
     if (verifyPassword(passcode, user.passwordHash, user.passwordSalt)) {
       return true;
@@ -546,9 +842,9 @@ function serializeFile(file: FileRecord) {
   };
 }
 
-function serializeUserForAdmin(user: UserRecord) {
-  const activeSessionCount = store.sessions.filter(
-    (s) => s.role === 'user' && s.userId === user.id && new Date(s.expiresAt).getTime() > Date.now()
+function serializeUserForAdmin(user: UserRecord, activeSessions: SessionRecord[]) {
+  const activeSessionCount = activeSessions.filter(
+    (s) => s.role === 'user' && s.userId === user.id
   ).length;
   return {
     id: user.id,
@@ -568,19 +864,32 @@ function serializeUserForAdmin(user: UserRecord) {
   };
 }
 
-function buildAdminDashboard() {
-  pruneExpiredSessions();
-  const activeUsers = store.users.filter((u) => u.status === 'active').length;
-  const pendingRequests = store.signupRequests.filter((r) => r.status === 'pending').length;
-  const totalDownloads = store.files.reduce((sum, f) => sum + (f.downloadCount || 0), 0);
-  const sessions = store.sessions.map((s) => ({
+async function buildAdminDashboard(meta: MetaState) {
+  const [users, files, signupRequests, allSessions, activityLogs] = await Promise.all([
+    listUsers(),
+    listFiles(),
+    listSignupRequests(),
+    listSessions(),
+    listActivityLogs(80),
+  ]);
+
+  const now = Date.now();
+  const activeSessions = allSessions.filter((s) => new Date(s.expiresAt).getTime() > now);
+  if (activeSessions.length !== allSessions.length) {
+    await deleteSessionsMatching((s) => new Date(s.expiresAt).getTime() <= now).catch(() => {});
+  }
+
+  const activeUsers = users.filter((u) => u.status === 'active').length;
+  const pendingRequests = signupRequests.filter((r) => r.status === 'pending').length;
+  const totalDownloads = files.reduce((sum, f) => sum + (f.downloadCount || 0), 0);
+  const sessions = activeSessions.map((s) => ({
     id: s.id,
     role: s.role,
     userId: s.userId,
     userName:
       s.role === 'admin'
-        ? `${store.admin?.name || 'Admin'} (Owner)`
-        : store.users.find((u) => u.id === s.userId)?.name || 'Deleted User',
+        ? `${meta.admin?.name || 'Admin'} (Owner)`
+        : users.find((u) => u.id === s.userId)?.name || 'Deleted User',
     createdAt: s.createdAt,
     expiresAt: s.expiresAt,
     lastSeenAt: s.lastSeenAt,
@@ -588,26 +897,26 @@ function buildAdminDashboard() {
   }));
 
   return {
-    settings: store.settings,
-    admin: store.admin
+    settings: meta.settings,
+    admin: meta.admin
       ? {
-          uid: store.admin.uid,
-          email: store.admin.email,
-          name: store.admin.name,
-          picture: store.admin.picture,
-          lockedAt: store.admin.lockedAt,
-          hasPasscode: Boolean(store.admin.passwordHash),
+          uid: meta.admin.uid,
+          email: meta.admin.email,
+          name: meta.admin.name,
+          picture: meta.admin.picture,
+          lockedAt: meta.admin.lockedAt,
+          hasPasscode: Boolean(meta.admin.passwordHash),
         }
       : null,
-    users: store.users.map(serializeUserForAdmin),
-    files: store.files.map(serializeFile),
-    signupRequests: store.signupRequests,
+    users: users.map((u) => serializeUserForAdmin(u, activeSessions)),
+    files: files.map(serializeFile),
+    signupRequests,
     sessions,
-    activityLogs: store.activityLogs.slice(0, 80),
+    activityLogs,
     stats: {
       activeUsers,
-      totalUsers: store.users.length,
-      publishedFiles: store.files.length,
+      totalUsers: users.length,
+      publishedFiles: files.length,
       pendingRequests,
       totalDownloads,
       activeSessions: sessions.length,
@@ -616,7 +925,7 @@ function buildAdminDashboard() {
 }
 
 function deleteFileSafely(dir: string, filename: string): void {
-  if (!filename) return;
+  if (!filename || IS_VERCEL || USE_FIRESTORE) return;
   const resolved = path.resolve(dir, path.basename(filename));
   if (!resolved.startsWith(dir + path.sep)) return;
   try {
@@ -633,9 +942,7 @@ const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 function checkLoginRateLimit(ip: string): boolean {
   const now = Date.now();
   const entry = loginAttempts.get(ip);
-  if (!entry || now > entry.resetAt) {
-    return true;
-  }
+  if (!entry || now > entry.resetAt) return true;
   return entry.count < 12;
 }
 function recordLoginFailure(ip: string): void {
@@ -651,32 +958,33 @@ function clearLoginFailures(ip: string): void {
   loginAttempts.delete(ip);
 }
 
-// Multer storage for APKs and Icons (strictly validated and confined)
 const allowedApkExts = new Set(['.apk', '.xapk', '.apks', '.zip', '.aab']);
 const allowedIconExts = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 
+function extToMime(ext: string): string {
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  if (ext === '.webp') return 'image/webp';
+  return 'image/png';
+}
+
 const uploadMiddleware = multer({
-  storage: multer.diskStorage({
-    destination: (_req, file, cb) => {
-      if (file.fieldname === 'iconFile') {
-        cb(null, UPLOAD_ICON_DIR);
-      } else {
-        cb(null, UPLOAD_APK_DIR);
-      }
-    },
-    filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname || '').toLowerCase();
-      if (file.fieldname === 'iconFile') {
-        const safeExt = allowedIconExts.has(ext) ? ext : '.png';
-        cb(null, `${crypto.randomUUID()}${safeExt}`);
-      } else {
-        const safeExt = allowedApkExts.has(ext) ? ext : '.apk';
-        cb(null, `${crypto.randomUUID()}${safeExt}`);
-      }
-    },
-  }),
+  storage: USE_FIRESTORE || IS_VERCEL
+    ? multer.memoryStorage()
+    : multer.diskStorage({
+        destination: (_req, file, cb) => {
+          cb(null, file.fieldname === 'iconFile' ? UPLOAD_ICON_DIR : UPLOAD_APK_DIR);
+        },
+        filename: (_req, file, cb) => {
+          const ext = path.extname(file.originalname || '').toLowerCase();
+          if (file.fieldname === 'iconFile') {
+            cb(null, `${crypto.randomUUID()}${allowedIconExts.has(ext) ? ext : '.png'}`);
+          } else {
+            cb(null, `${crypto.randomUUID()}${allowedApkExts.has(ext) ? ext : '.apk'}`);
+          }
+        },
+      }),
   limits: {
-    fileSize: 150 * 1024 * 1024, // 150 MB max APK
+    fileSize: USE_FIRESTORE || IS_VERCEL ? 4 * 1024 * 1024 : 150 * 1024 * 1024,
     files: 2,
   },
   fileFilter: (_req, file, cb) => {
@@ -690,6 +998,14 @@ const uploadMiddleware = multer({
       return;
     }
     if (file.fieldname === 'apkFile') {
+      if (IS_VERCEL) {
+        cb(
+          new Error(
+            'Direct APK uploads are disabled on Vercel. Upload your APK to Google Drive, GitHub Releases, or Telegram and paste the link in Download Link.'
+          )
+        );
+        return;
+      }
       if (!allowedApkExts.has(ext)) {
         cb(new Error('Only .apk, .xapk, .apks, .aab, or .zip package files are allowed.'));
         return;
@@ -713,23 +1029,36 @@ app.use((_req, res, next) => {
   next();
 });
 
+// Ensure Vercel has Firestore credentials configured before handling API calls
+app.use('/api', (_req, res, next) => {
+  if (IS_VERCEL && !firestoreDb) {
+    res.status(503).json({
+      error:
+        'Firestore is not configured yet. Add FIREBASE_SERVICE_ACCOUNT_JSON in Vercel Project Settings → Environment Variables and redeploy.',
+    });
+    return;
+  }
+  next();
+});
+
 // CSRF protection on state-changing API routes
 function verifyCsrf(req: Request, res: Response, next: NextFunction): void {
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
     next();
     return;
   }
-  const customHeader = req.headers['x-requested-with'];
-  if (customHeader === 'KeystoneVault') {
+  if (req.headers['x-requested-with'] === 'KeystoneVault') {
     next();
     return;
   }
   const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || '')
+    .toString()
+    .split(',')[0]
+    .trim();
   if (origin && host) {
     try {
-      const originHost = new URL(origin).host;
-      if (originHost === host) {
+      if (new URL(origin).host === host) {
         next();
         return;
       }
@@ -742,44 +1071,63 @@ function verifyCsrf(req: Request, res: Response, next: NextFunction): void {
 
 app.use('/api', verifyCsrf);
 
-// Auth helpers
+// Wrap async route handlers safely
+type AsyncHandler = (req: Request, res: Response, next: NextFunction) => Promise<void>;
+const wrap = (fn: AsyncHandler) => (req: Request, res: Response, next: NextFunction) => {
+  fn(req, res, next).catch(next);
+};
+
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const auth = getAuthenticatedSession(req);
-  if (!auth) {
-    res.status(401).json({ error: 'Your session expired or you are not signed in.' });
-    return;
-  }
-  (req as Request & { vaultAuth?: typeof auth }).vaultAuth = auth;
-  next();
+  getAuthenticatedSession(req)
+    .then((auth) => {
+      if (!auth) {
+        res.status(401).json({ error: 'Your session expired or you are not signed in.' });
+        return;
+      }
+      (req as Request & { vaultAuth?: AuthContext }).vaultAuth = auth;
+      next();
+    })
+    .catch(next);
 }
 
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
-  const auth = getAuthenticatedSession(req);
-  if (!auth || auth.session.role !== 'admin') {
-    res.status(403).json({ error: 'Admin access required.' });
+  getAuthenticatedSession(req)
+    .then((auth) => {
+      if (!auth || auth.session.role !== 'admin') {
+        res.status(403).json({ error: 'Admin access required.' });
+        return;
+      }
+      (req as Request & { vaultAuth?: AuthContext }).vaultAuth = auth;
+      next();
+    })
+    .catch(next);
+}
+
+function getReqAuth(req: Request): AuthContext {
+  return (req as Request & { vaultAuth: AuthContext }).vaultAuth;
+}
+
+// Public vault metadata
+app.get(
+  '/api/public/config',
+  wrap(async (_req, res) => {
+    const meta = await getMeta();
+    res.json({
+      vaultName: meta.settings.vaultName,
+      welcomeSubtitle: meta.settings.welcomeSubtitle,
+      signupNotice: meta.settings.signupNotice,
+      allowSignups: meta.settings.allowSignups,
+      adminLocked: Boolean(meta.admin),
+    });
+  })
+);
+
+// Safe local icon serving (for local dev disk uploads only)
+app.get('/api/icons/:filename', (req, res) => {
+  if (IS_VERCEL) {
+    res.status(404).json({ error: 'Icon not found.' });
     return;
   }
-  (req as Request & { vaultAuth?: typeof auth }).vaultAuth = auth;
-  next();
-}
-
-function getReqAuth(req: Request) {
-  return (req as Request & { vaultAuth: { session: SessionRecord; user?: UserRecord } }).vaultAuth;
-}
-
-// Public vault metadata (no PII, no files)
-app.get('/api/public/config', (_req, res) => {
-  res.json({
-    vaultName: store.settings.vaultName,
-    welcomeSubtitle: store.settings.welcomeSubtitle,
-    signupNotice: store.settings.signupNotice,
-    allowSignups: store.settings.allowSignups,
-    adminLocked: Boolean(store.admin),
-  });
-});
-
-// Safe icon serving (strict filename pattern + path confinement)
-app.get('/api/icons/:filename', (req, res) => {
   const filename = path.basename(req.params.filename || '');
   if (!/^[a-f0-9-]+\.(png|jpg|jpeg|webp)$/i.test(filename)) {
     res.status(400).json({ error: 'Invalid icon name.' });
@@ -795,73 +1143,77 @@ app.get('/api/icons/:filename', (req, res) => {
 });
 
 // Current session
-app.get('/api/auth/me', (req, res) => {
-  const auth = getAuthenticatedSession(req);
-  if (!auth) {
+app.get(
+  '/api/auth/me',
+  wrap(async (req, res) => {
+    const auth = await getAuthenticatedSession(req);
+    if (!auth) {
+      res.json({ authenticated: false, session: null });
+      return;
+    }
+    const { session, meta, user } = auth;
+    if (session.role === 'admin' && meta.admin) {
+      const reminderDue = meta.admin.passwordHash
+        ? isReminderDue(
+            meta.admin.lastReminderAt,
+            null,
+            meta.admin.passwordUpdatedAt || meta.admin.lockedAt,
+            meta.settings.reminderIntervalDays
+          )
+        : false;
+      res.json({
+        authenticated: true,
+        session: {
+          role: 'admin',
+          userId: meta.admin.uid,
+          name: meta.admin.name,
+          email: meta.admin.email,
+          picture: meta.admin.picture,
+          sessionStartedAt: session.createdAt,
+          sessionExpiresAt: session.expiresAt,
+          reminderDue,
+          reminderIntervalDays: meta.settings.reminderIntervalDays,
+          lastReminderAt: meta.admin.lastReminderAt || null,
+          hasPassword: Boolean(meta.admin.passwordHash),
+          adminLockedAt: meta.admin.lockedAt,
+        },
+      });
+      return;
+    }
+    if (user) {
+      const reminderDue = isReminderDue(
+        user.lastReminderAt,
+        user.reminderSnoozedUntil,
+        user.lastLoginAt || user.createdAt,
+        meta.settings.reminderIntervalDays
+      );
+      res.json({
+        authenticated: true,
+        session: {
+          role: 'user',
+          userId: user.id,
+          name: user.name,
+          username: user.username,
+          avatarColor: user.avatarColor,
+          greetingNote: user.greetingNote,
+          sessionStartedAt: session.createdAt,
+          sessionExpiresAt: session.expiresAt,
+          reminderDue,
+          reminderIntervalDays: meta.settings.reminderIntervalDays,
+          lastReminderAt: user.lastReminderAt,
+          hasPassword: true,
+        },
+      });
+      return;
+    }
     res.json({ authenticated: false, session: null });
-    return;
-  }
-  const { session, user } = auth;
-  if (session.role === 'admin' && store.admin) {
-    const reminderDue = store.admin.passwordHash
-      ? isReminderDue(
-          store.admin.lastReminderAt,
-          null,
-          store.admin.passwordUpdatedAt || store.admin.lockedAt,
-          store.settings.reminderIntervalDays
-        )
-      : false;
-    res.json({
-      authenticated: true,
-      session: {
-        role: 'admin',
-        userId: store.admin.uid,
-        name: store.admin.name,
-        email: store.admin.email,
-        picture: store.admin.picture,
-        sessionStartedAt: session.createdAt,
-        sessionExpiresAt: session.expiresAt,
-        reminderDue,
-        reminderIntervalDays: store.settings.reminderIntervalDays,
-        lastReminderAt: store.admin.lastReminderAt || null,
-        hasPassword: Boolean(store.admin.passwordHash),
-        adminLockedAt: store.admin.lockedAt,
-      },
-    });
-    return;
-  }
-  if (user) {
-    const reminderDue = isReminderDue(
-      user.lastReminderAt,
-      user.reminderSnoozedUntil,
-      user.lastLoginAt || user.createdAt,
-      store.settings.reminderIntervalDays
-    );
-    res.json({
-      authenticated: true,
-      session: {
-        role: 'user',
-        userId: user.id,
-        name: user.name,
-        username: user.username,
-        avatarColor: user.avatarColor,
-        greetingNote: user.greetingNote,
-        sessionStartedAt: session.createdAt,
-        sessionExpiresAt: session.expiresAt,
-        reminderDue,
-        reminderIntervalDays: store.settings.reminderIntervalDays,
-        lastReminderAt: user.lastReminderAt,
-        hasPassword: true,
-      },
-    });
-    return;
-  }
-  res.json({ authenticated: false, session: null });
-});
+  })
+);
 
-// Admin Google Sign-In (First verified Google account locks Admin on server!)
-app.post('/api/auth/admin-login', async (req, res) => {
-  try {
+// Admin Google Sign-In
+app.post(
+  '/api/auth/admin-login',
+  wrap(async (req, res) => {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (!token) {
@@ -869,14 +1221,23 @@ app.post('/api/auth/admin-login', async (req, res) => {
       return;
     }
 
-    const decoded = await adminAuth.verifyIdToken(token);
+    let decoded;
+    try {
+      decoded = await adminAuth.verifyIdToken(token);
+    } catch (err) {
+      console.error('Admin token verification failed:', err);
+      res.status(401).json({ error: 'Could not verify Google sign-in token. Please try again.' });
+      return;
+    }
+
     if (!decoded.email || decoded.email_verified !== true) {
       res.status(403).json({ error: 'A verified Google email account is required.' });
       return;
     }
 
-    if (!store.admin) {
-      store.admin = {
+    const meta = await getMeta();
+    if (!meta.admin) {
+      meta.admin = {
         uid: decoded.uid,
         email: decoded.email,
         name: decoded.name || decoded.email.split('@')[0] || 'Vault Admin',
@@ -884,653 +1245,531 @@ app.post('/api/auth/admin-login', async (req, res) => {
         lockedAt: new Date().toISOString(),
         lastReminderAt: new Date().toISOString(),
       };
-      logActivity(
+      await saveMeta(meta);
+      await addActivity(
         'security',
-        store.admin.name,
-        `Locked server admin ownership to ${store.admin.email}.`
+        meta.admin.name,
+        `Locked server admin ownership to ${meta.admin.email}.`
       );
-    } else if (store.admin.uid !== decoded.uid) {
-      logActivity(
-        'security',
-        decoded.email,
-        'Blocked unauthorized Google admin sign-in attempt.'
-      );
-      saveStore(store);
+    } else if (meta.admin.uid !== decoded.uid) {
+      await addActivity('security', decoded.email, 'Blocked unauthorized Google admin sign-in attempt.');
       res.status(403).json({
         error: 'Admin access is already permanently locked to the original Google owner.',
       });
       return;
     } else {
-      if (decoded.picture && !store.admin.picture) {
-        store.admin.picture = decoded.picture;
+      if (decoded.picture && !meta.admin.picture) {
+        meta.admin.picture = decoded.picture;
+        await saveMeta(meta);
       }
-      logActivity('auth', store.admin.name, 'Admin signed in via Google.');
+      await addActivity('auth', meta.admin.name, 'Admin signed in via Google.');
     }
 
-    createSession(req, res, 'admin', store.admin.uid, store.settings.defaultSessionDays || 7);
-    saveStore(store);
+    await createSession(req, res, 'admin', meta.admin.uid, meta.settings.defaultSessionDays || 7);
 
     res.json({
       ok: true,
-      lockedJustNow: store.admin.uid === decoded.uid,
+      lockedJustNow: meta.admin.uid === decoded.uid,
       admin: {
-        uid: store.admin.uid,
-        email: store.admin.email,
-        name: store.admin.name,
-        picture: store.admin.picture,
-        lockedAt: store.admin.lockedAt,
+        uid: meta.admin.uid,
+        email: meta.admin.email,
+        name: meta.admin.name,
+        picture: meta.admin.picture,
+        lockedAt: meta.admin.lockedAt,
       },
     });
-  } catch (err) {
-    console.error('Admin token verification failed:', err);
-    res.status(401).json({ error: 'Could not verify Google sign-in token. Please try again.' });
-  }
-});
+  })
+);
 
-// VIP Passcode Login (7-day persistent session!)
-app.post('/api/auth/passcode-login', (req, res) => {
-  const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
-    .toString()
-    .split(',')[0]
-    .trim();
-  if (!checkLoginRateLimit(ip)) {
-    res.status(429).json({ error: 'Too many attempts. Please wait a few minutes and try again.' });
-    return;
-  }
+// VIP Passcode Login
+app.post(
+  '/api/auth/passcode-login',
+  wrap(async (req, res) => {
+    const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+      .toString()
+      .split(',')[0]
+      .trim();
+    if (!checkLoginRateLimit(ip)) {
+      res.status(429).json({ error: 'Too many attempts. Please wait a few minutes and try again.' });
+      return;
+    }
 
-  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
-  if (!passcode || passcode.length < 3 || passcode.length > 128) {
-    res.status(400).json({ error: 'Please enter a valid access passcode.' });
-    return;
-  }
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (!passcode || passcode.length < 3 || passcode.length > 128) {
+      res.status(400).json({ error: 'Please enter a valid access passcode.' });
+      return;
+    }
 
-  // Check if admin also configured an optional passcode
-  if (
-    store.admin?.passwordHash &&
-    store.admin?.passwordSalt &&
-    verifyPassword(passcode, store.admin.passwordHash, store.admin.passwordSalt)
-  ) {
+    const [meta, users] = await Promise.all([getMeta(), listUsers()]);
+
+    if (
+      meta.admin?.passwordHash &&
+      meta.admin?.passwordSalt &&
+      verifyPassword(passcode, meta.admin.passwordHash, meta.admin.passwordSalt)
+    ) {
+      clearLoginFailures(ip);
+      await createSession(req, res, 'admin', meta.admin.uid, meta.settings.defaultSessionDays || 7);
+      await addActivity('auth', meta.admin.name, 'Admin signed in with master passcode.');
+      res.json({ ok: true, role: 'admin' });
+      return;
+    }
+
+    const matchedUser = users.find((u) => verifyPassword(passcode, u.passwordHash, u.passwordSalt));
+    if (!matchedUser) {
+      recordLoginFailure(ip);
+      await addActivity('security', 'Visitor', 'Failed passcode login attempt.');
+      res.status(401).json({ error: 'Incorrect passcode. Not a VIP member yet? Request access below.' });
+      return;
+    }
+
+    if (matchedUser.status !== 'active') {
+      res.status(403).json({ error: 'Your VIP access is currently suspended by the admin.' });
+      return;
+    }
+
     clearLoginFailures(ip);
-    createSession(req, res, 'admin', store.admin.uid, store.settings.defaultSessionDays || 7);
-    logActivity('auth', store.admin.name, 'Admin signed in with master passcode.');
-    saveStore(store);
-    res.json({ ok: true, role: 'admin' });
-    return;
-  }
+    const nowIso = new Date().toISOString();
+    matchedUser.lastLoginAt = nowIso;
+    if (!matchedUser.lastReminderAt) {
+      matchedUser.lastReminderAt = nowIso;
+    }
+    const sessionDays = Math.max(1, meta.settings.defaultSessionDays || 7);
+    await Promise.all([
+      saveUser(matchedUser),
+      createSession(req, res, 'user', matchedUser.id, sessionDays),
+      addActivity('auth', matchedUser.name, `Signed in via passcode (${sessionDays}-day session).`),
+    ]);
 
-  // Find matching VIP user by passcode
-  const matchedUser = store.users.find((u) =>
-    verifyPassword(passcode, u.passwordHash, u.passwordSalt)
-  );
-
-  if (!matchedUser) {
-    recordLoginFailure(ip);
-    logActivity('security', 'Visitor', 'Failed passcode login attempt.');
-    saveStore(store);
-    res.status(401).json({ error: 'Incorrect passcode. Not a VIP member yet? Request access below.' });
-    return;
-  }
-
-  if (matchedUser.status !== 'active') {
-    res.status(403).json({ error: 'Your VIP access is currently suspended by the admin.' });
-    return;
-  }
-
-  clearLoginFailures(ip);
-  const nowIso = new Date().toISOString();
-  matchedUser.lastLoginAt = nowIso;
-  if (!matchedUser.lastReminderAt) {
-    matchedUser.lastReminderAt = nowIso;
-  }
-  const sessionDays = Math.max(1, store.settings.defaultSessionDays || 7);
-  createSession(req, res, 'user', matchedUser.id, sessionDays);
-  logActivity('auth', matchedUser.name, `Signed in via passcode (${sessionDays}-day session).`);
-  saveStore(store);
-
-  res.json({ ok: true, role: 'user', name: matchedUser.name });
-});
+    res.json({ ok: true, role: 'user', name: matchedUser.name });
+  })
+);
 
 // Logout
-app.post('/api/auth/logout', (req, res) => {
-  const cookies = parseCookies(req);
-  const rawToken = cookies[SESSION_COOKIE];
-  if (rawToken) {
-    const digest = hashToken(rawToken);
-    store.sessions = store.sessions.filter((s) => s.tokenHash !== digest);
-    saveStore(store);
-  }
-  clearSessionCookie(req, res);
-  res.json({ ok: true });
-});
+app.post(
+  '/api/auth/logout',
+  wrap(async (req, res) => {
+    const cookies = parseCookies(req);
+    const rawToken = cookies[SESSION_COOKIE];
+    if (rawToken) {
+      const digest = hashToken(rawToken);
+      await deleteSessionsMatching((s) => s.tokenHash === digest);
+    }
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  })
+);
 
-// Public "Not VIP? Sign up" Request
-app.post('/api/signup-requests', (req, res) => {
-  if (!store.settings.allowSignups) {
-    res.status(403).json({ error: 'New VIP signup requests are currently closed.' });
-    return;
-  }
-  const realName = typeof req.body?.realName === 'string' ? req.body.realName.trim() : '';
-  const contact = typeof req.body?.contact === 'string' ? req.body.contact.trim() : '';
-  const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
+// Public Signup Request
+app.post(
+  '/api/signup-requests',
+  wrap(async (req, res) => {
+    const meta = await getMeta();
+    if (!meta.settings.allowSignups) {
+      res.status(403).json({ error: 'New VIP signup requests are currently closed.' });
+      return;
+    }
+    const realName = typeof req.body?.realName === 'string' ? req.body.realName.trim() : '';
+    const contact = typeof req.body?.contact === 'string' ? req.body.contact.trim() : '';
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
 
-  if (realName.length < 2 || realName.length > 100) {
-    res.status(400).json({ error: 'Please provide your real full name (2–100 characters).' });
-    return;
-  }
-  if (contact.length < 3 || contact.length > 120) {
-    res.status(400).json({ error: 'Please provide a valid email, phone, or social handle.' });
-    return;
-  }
-  if (note.length > 400) {
-    res.status(400).json({ error: 'Note must be 400 characters or fewer.' });
-    return;
-  }
+    if (realName.length < 2 || realName.length > 100) {
+      res.status(400).json({ error: 'Please provide your real full name (2–100 characters).' });
+      return;
+    }
+    if (contact.length < 3 || contact.length > 120) {
+      res.status(400).json({ error: 'Please provide a valid email, phone, or social handle.' });
+      return;
+    }
+    if (note.length > 400) {
+      res.status(400).json({ error: 'Note must be 400 characters or fewer.' });
+      return;
+    }
 
-  const record: SignupRequestRecord = {
-    id: crypto.randomUUID(),
-    realName,
-    contact,
-    note,
-    status: 'pending',
-    adminNote: '',
-    createdAt: new Date().toISOString(),
-    reviewedAt: null,
-    assignedUserId: null,
-  };
+    const record: SignupRequestRecord = {
+      id: crypto.randomUUID(),
+      realName,
+      contact,
+      note,
+      status: 'pending',
+      adminNote: '',
+      createdAt: new Date().toISOString(),
+      reviewedAt: null,
+      assignedUserId: null,
+    };
 
-  store.signupRequests.unshift(record);
-  if (store.signupRequests.length > 300) {
-    store.signupRequests = store.signupRequests.slice(0, 300);
-  }
-  logActivity('signup', realName, `Submitted VIP access request (${contact}).`);
-  saveStore(store);
+    await Promise.all([
+      saveSignupRequest(record),
+      addActivity('signup', realName, `Submitted VIP access request (${contact}).`),
+    ]);
 
-  res.status(201).json({ ok: true, id: record.id });
-});
+    res.status(201).json({ ok: true, id: record.id });
+  })
+);
 
 // Authenticated user vault file list
-app.get('/api/vault/files', requireAuth, (req, res) => {
-  const { session, user } = getReqAuth(req);
-  const files =
-    session.role === 'admin'
-      ? store.files.map(serializeFile)
-      : store.files
-          .filter((file) => user && canUserAccessFile(file, user.id))
-          .map((file) => ({
-            id: file.id,
-            name: file.name,
-            version: file.version,
-            category: file.category,
-            description: file.description,
-            iconUrl: file.iconUrl,
-            externalUrl: file.externalUrl,
-            directFileName: file.directFileName,
-            directFileSize: file.directFileSize,
-            hasDirectFile: Boolean(file.storedFileName),
-            downloadCount: file.downloadCount,
-            publishedAt: file.publishedAt,
-            updatedAt: file.updatedAt,
-          }));
-  res.json({ files });
-});
+app.get(
+  '/api/vault/files',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    const allFiles = await listFiles();
+    const files =
+      session.role === 'admin'
+        ? allFiles.map(serializeFile)
+        : allFiles
+            .filter((file) => user && canUserAccessFile(file, user.id))
+            .map((file) => ({
+              id: file.id,
+              name: file.name,
+              version: file.version,
+              category: file.category,
+              description: file.description,
+              iconUrl: file.iconUrl,
+              externalUrl: file.externalUrl,
+              directFileName: file.directFileName,
+              directFileSize: file.directFileSize,
+              hasDirectFile: Boolean(file.storedFileName),
+              downloadCount: file.downloadCount,
+              publishedAt: file.publishedAt,
+              updatedAt: file.updatedAt,
+            }));
+    res.json({ files });
+  })
+);
 
-// Authenticated direct APK download (checks per-user access!)
-app.get('/api/files/:id/download', requireAuth, (req, res) => {
-  const { session, user } = getReqAuth(req);
-  const file = store.files.find((f) => f.id === req.params.id);
-  if (!file) {
-    res.status(404).json({ error: 'File not found.' });
-    return;
-  }
-  if (session.role !== 'admin' && (!user || !canUserAccessFile(file, user.id))) {
-    res.status(403).json({ error: 'You do not have access to this file.' });
-    return;
-  }
-  if (!file.storedFileName) {
-    res.status(404).json({ error: 'No direct APK file is attached to this entry.' });
-    return;
-  }
-  const safeName = path.basename(file.storedFileName);
-  const resolved = path.resolve(UPLOAD_APK_DIR, safeName);
-  if (!resolved.startsWith(UPLOAD_APK_DIR + path.sep) || !fs.existsSync(resolved)) {
-    res.status(404).json({ error: 'Stored APK file could not be found.' });
-    return;
-  }
+// Authenticated direct APK download (local dev disk only)
+app.get(
+  '/api/files/:id/download',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, meta, user } = getReqAuth(req);
+    const file = await getFileById(req.params.id);
+    if (!file) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    if (session.role !== 'admin' && (!user || !canUserAccessFile(file, user.id))) {
+      res.status(403).json({ error: 'You do not have access to this file.' });
+      return;
+    }
+    if (!file.storedFileName || IS_VERCEL || USE_FIRESTORE) {
+      res.status(404).json({ error: 'No direct APK file is hosted on this server. Use the download link instead.' });
+      return;
+    }
+    const resolved = path.resolve(UPLOAD_APK_DIR, path.basename(file.storedFileName));
+    if (!resolved.startsWith(UPLOAD_APK_DIR + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Stored APK file could not be found.' });
+      return;
+    }
 
-  file.downloadCount += 1;
-  if (user) {
-    user.totalDownloads += 1;
-    logActivity('file', user.name, `Downloaded ${file.name} (${file.directFileName}).`);
-  } else if (store.admin) {
-    logActivity('file', store.admin.name, `Downloaded ${file.name}.`);
-  }
-  saveStore(store);
+    await incrementDownloadCounters(file, user);
+    await addActivity(
+      'file',
+      user?.name || meta.admin?.name || 'Admin',
+      `Downloaded ${file.name} (${file.directFileName}).`
+    );
 
-  const downloadName = sanitizeDownloadFilename(file.directFileName || `${file.name}.apk`);
-  res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
-  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-  res.sendFile(resolved);
-});
+    const downloadName = sanitizeDownloadFilename(file.directFileName || `${file.name}.apk`);
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.sendFile(resolved);
+  })
+);
 
-// Track external link click download count
-app.post('/api/files/:id/track-external', requireAuth, (req, res) => {
-  const { session, user } = getReqAuth(req);
-  const file = store.files.find((f) => f.id === req.params.id);
-  if (!file || !file.externalUrl) {
-    res.status(404).json({ error: 'External link not found.' });
-    return;
-  }
-  if (session.role !== 'admin' && (!user || !canUserAccessFile(file, user.id))) {
-    res.status(403).json({ error: 'You do not have access to this file.' });
-    return;
-  }
-  file.downloadCount += 1;
-  if (user) {
-    user.totalDownloads += 1;
-    logActivity('file', user.name, `Opened external download for ${file.name}.`);
-  }
-  saveStore(store);
-  res.json({ ok: true, downloadCount: file.downloadCount });
-});
+// Track external link download count
+app.post(
+  '/api/files/:id/track-external',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    const file = await getFileById(req.params.id);
+    if (!file || !file.externalUrl) {
+      res.status(404).json({ error: 'External link not found.' });
+      return;
+    }
+    if (session.role !== 'admin' && (!user || !canUserAccessFile(file, user.id))) {
+      res.status(403).json({ error: 'You do not have access to this file.' });
+      return;
+    }
+    const nextCount = await incrementDownloadCounters(file, user);
+    if (user) {
+      await addActivity('file', user.name, `Opened external download for ${file.name}.`);
+    }
+    res.json({ ok: true, downloadCount: nextCount });
+  })
+);
 
-// Profile update (name, greeting, avatar color — for user or admin)
-app.put('/api/profile', requireAuth, (req, res) => {
-  const { session, user } = getReqAuth(req);
-  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-  const greetingNote = typeof req.body?.greetingNote === 'string' ? req.body.greetingNote.trim() : '';
-  const avatarColor = typeof req.body?.avatarColor === 'string' ? req.body.avatarColor.trim() : '';
+// Profile update
+app.put(
+  '/api/profile',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, meta, user } = getReqAuth(req);
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const greetingNote = typeof req.body?.greetingNote === 'string' ? req.body.greetingNote.trim() : '';
+    const avatarColor = typeof req.body?.avatarColor === 'string' ? req.body.avatarColor.trim() : '';
 
-  if (name.length < 2 || name.length > 80) {
-    res.status(400).json({ error: 'Name must be between 2 and 80 characters.' });
-    return;
-  }
+    if (name.length < 2 || name.length > 80) {
+      res.status(400).json({ error: 'Name must be between 2 and 80 characters.' });
+      return;
+    }
 
-  if (session.role === 'admin' && store.admin) {
-    store.admin.name = name;
-    logActivity('auth', name, 'Admin updated display profile.');
-    saveStore(store);
-    res.json({ ok: true, name });
-    return;
-  }
+    if (session.role === 'admin' && meta.admin) {
+      meta.admin.name = name;
+      await Promise.all([saveMeta(meta), addActivity('auth', name, 'Admin updated display profile.')]);
+      res.json({ ok: true, name });
+      return;
+    }
 
-  if (user) {
-    user.name = name;
-    if (greetingNote.length <= 160) user.greetingNote = greetingNote;
-    if (/^#[0-9a-fA-F]{6}$/.test(avatarColor)) user.avatarColor = avatarColor;
-    logActivity('user', user.name, 'Updated personal profile settings.');
-    saveStore(store);
-    res.json({ ok: true, name: user.name, greetingNote: user.greetingNote, avatarColor: user.avatarColor });
-    return;
-  }
+    if (user) {
+      user.name = name;
+      if (greetingNote.length <= 160) user.greetingNote = greetingNote;
+      if (/^#[0-9a-fA-F]{6}$/.test(avatarColor)) user.avatarColor = avatarColor;
+      await Promise.all([saveUser(user), addActivity('user', user.name, 'Updated personal profile settings.')]);
+      res.json({ ok: true, name: user.name, greetingNote: user.greetingNote, avatarColor: user.avatarColor });
+      return;
+    }
 
-  res.status(404).json({ error: 'Account not found.' });
-});
+    res.status(404).json({ error: 'Account not found.' });
+  })
+);
 
-// Change password/passcode (admin or VIP user who knows their current password)
-app.put('/api/profile/password', requireAuth, (req, res) => {
-  const { session, user } = getReqAuth(req);
-  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword.trim() : '';
-  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
+// Change password/passcode
+app.put(
+  '/api/profile/password',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, meta, user } = getReqAuth(req);
+    const currentPassword =
+      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword.trim() : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
 
-  if (newPassword.length < 4 || newPassword.length > 100) {
-    res.status(400).json({ error: 'New passcode must be 4–100 characters long.' });
-    return;
-  }
+    if (newPassword.length < 4 || newPassword.length > 100) {
+      res.status(400).json({ error: 'New passcode must be 4–100 characters long.' });
+      return;
+    }
 
-  if (session.role === 'admin' && store.admin) {
-    if (store.admin.passwordHash && store.admin.passwordSalt) {
-      if (!verifyPassword(currentPassword, store.admin.passwordHash, store.admin.passwordSalt)) {
-        res.status(401).json({ error: 'Current passcode does not match.' });
+    const users = await listUsers();
+
+    if (session.role === 'admin' && meta.admin) {
+      if (meta.admin.passwordHash && meta.admin.passwordSalt) {
+        if (!verifyPassword(currentPassword, meta.admin.passwordHash, meta.admin.passwordSalt)) {
+          res.status(401).json({ error: 'Current passcode does not match.' });
+          return;
+        }
+      }
+      if (isPasscodeTakenInData(meta.admin, users, newPassword, undefined, true)) {
+        res.status(409).json({ error: 'That passcode is already assigned to a VIP user. Choose a unique one.' });
         return;
       }
-    }
-    if (isPasscodeTaken(newPassword, undefined, true)) {
-      res.status(409).json({ error: 'That passcode is already assigned to a VIP user. Choose a unique one.' });
+      const { hash, salt } = hashPassword(newPassword);
+      meta.admin.passwordHash = hash;
+      meta.admin.passwordSalt = salt;
+      meta.admin.passwordUpdatedAt = new Date().toISOString();
+      meta.admin.lastReminderAt = new Date().toISOString();
+      await Promise.all([saveMeta(meta), addActivity('security', meta.admin.name, 'Updated admin passcode.')]);
+      res.json({ ok: true });
       return;
     }
-    const { hash, salt } = hashPassword(newPassword);
-    store.admin.passwordHash = hash;
-    store.admin.passwordSalt = salt;
-    store.admin.passwordUpdatedAt = new Date().toISOString();
-    store.admin.lastReminderAt = new Date().toISOString();
-    logActivity('security', store.admin.name, 'Updated admin passcode.');
-    saveStore(store);
-    res.json({ ok: true });
-    return;
-  }
 
-  if (!user) {
-    res.status(404).json({ error: 'User not found.' });
-    return;
-  }
-
-  if (!verifyPassword(currentPassword, user.passwordHash, user.passwordSalt)) {
-    res.status(401).json({ error: 'Current passcode is incorrect.' });
-    return;
-  }
-
-  if (isPasscodeTaken(newPassword, user.id, false)) {
-    res.status(409).json({ error: 'That passcode is unavailable. Please choose a different one.' });
-    return;
-  }
-
-  const { hash, salt } = hashPassword(newPassword);
-  user.passwordHash = hash;
-  user.passwordSalt = salt;
-  const nowIso = new Date().toISOString();
-  user.passwordUpdatedAt = nowIso;
-  user.lastReminderAt = nowIso;
-  user.reminderSnoozedUntil = null;
-  logActivity('security', user.name, 'Changed personal VIP passcode.');
-  saveStore(store);
-  res.json({ ok: true });
-});
-
-// Weekly password check-in ("Still remember password? 😁")
-app.post('/api/profile/checkin', requireAuth, (req, res) => {
-  const { session, user } = getReqAuth(req);
-  const mode = req.body?.mode === 'verify' ? 'verify' : req.body?.mode === 'snooze' ? 'snooze' : 'confirm';
-  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword.trim() : '';
-  const nowIso = new Date().toISOString();
-
-  if (session.role === 'admin' && store.admin) {
-    if (mode === 'verify' && store.admin.passwordHash && store.admin.passwordSalt) {
-      if (!verifyPassword(currentPassword, store.admin.passwordHash, store.admin.passwordSalt)) {
-        res.status(401).json({ error: 'That did not match your current passcode.' });
-        return;
-      }
-    }
-    store.admin.lastReminderAt = nowIso;
-    saveStore(store);
-    res.json({ ok: true, verified: mode === 'verify', reminderDue: false });
-    return;
-  }
-
-  if (!user) {
-    res.status(404).json({ error: 'User not found.' });
-    return;
-  }
-
-  if (mode === 'verify') {
-    if (!verifyPassword(currentPassword, user.passwordHash, user.passwordSalt)) {
-      res.status(401).json({ error: 'That did not match your current passcode. You can change it in Profile Settings.' });
-      return;
-    }
-    user.lastReminderAt = nowIso;
-    user.reminderSnoozedUntil = null;
-    logActivity('auth', user.name, 'Verified passcode during weekly check-in.');
-    saveStore(store);
-    res.json({ ok: true, verified: true, reminderDue: false });
-    return;
-  }
-
-  if (mode === 'snooze') {
-    user.reminderSnoozedUntil = new Date(Date.now() + DAY_MS).toISOString();
-    saveStore(store);
-    res.json({ ok: true, verified: false, reminderDue: false });
-    return;
-  }
-
-  user.lastReminderAt = nowIso;
-  user.reminderSnoozedUntil = null;
-  logActivity('auth', user.name, 'Confirmed remembering passcode on weekly check-in.');
-  saveStore(store);
-  res.json({ ok: true, verified: false, reminderDue: false });
-});
-
-// ======================== ADMIN ROUTES ========================
-
-app.get('/api/admin/dashboard', requireAdmin, (_req, res) => {
-  res.json(buildAdminDashboard());
-});
-
-// Update Vault Settings
-app.put('/api/admin/settings', requireAdmin, (req, res) => {
-  const body = req.body || {};
-  const vaultName = typeof body.vaultName === 'string' ? body.vaultName.trim() : store.settings.vaultName;
-  const welcomeSubtitle =
-    typeof body.welcomeSubtitle === 'string' ? body.welcomeSubtitle.trim() : store.settings.welcomeSubtitle;
-  const signupNotice =
-    typeof body.signupNotice === 'string' ? body.signupNotice.trim() : store.settings.signupNotice;
-  const reminderIntervalDays = Number(body.reminderIntervalDays);
-  const defaultSessionDays = Number(body.defaultSessionDays);
-  const allowSignups = typeof body.allowSignups === 'boolean' ? body.allowSignups : store.settings.allowSignups;
-
-  if (vaultName.length < 2 || vaultName.length > 60) {
-    res.status(400).json({ error: 'Vault name must be 2–60 characters.' });
-    return;
-  }
-
-  store.settings = {
-    vaultName,
-    welcomeSubtitle: welcomeSubtitle.slice(0, 220),
-    signupNotice: signupNotice.slice(0, 320),
-    reminderIntervalDays:
-      Number.isFinite(reminderIntervalDays) && reminderIntervalDays >= 1 && reminderIntervalDays <= 30
-        ? Math.floor(reminderIntervalDays)
-        : store.settings.reminderIntervalDays,
-    defaultSessionDays:
-      Number.isFinite(defaultSessionDays) && defaultSessionDays >= 1 && defaultSessionDays <= 30
-        ? Math.floor(defaultSessionDays)
-        : store.settings.defaultSessionDays,
-    allowSignups,
-  };
-  logActivity('settings', store.admin?.name || 'Admin', `Updated vault settings (${vaultName}).`);
-  saveStore(store);
-  res.json({ ok: true, settings: store.settings });
-});
-
-// Create VIP User
-app.post('/api/admin/users', requireAdmin, (req, res) => {
-  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-  const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-  const realIdentity = typeof req.body?.realIdentity === 'string' ? req.body.realIdentity.trim() : '';
-  const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
-  const greetingNote = typeof req.body?.greetingNote === 'string' ? req.body.greetingNote.trim() : '';
-  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
-  const avatarColor =
-    typeof req.body?.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(req.body.avatarColor)
-      ? req.body.avatarColor
-      : AVATAR_COLORS[store.users.length % AVATAR_COLORS.length];
-
-  if (name.length < 2 || name.length > 80) {
-    res.status(400).json({ error: 'Name must be 2–80 characters.' });
-    return;
-  }
-  if (passcode.length < 4 || passcode.length > 100) {
-    res.status(400).json({ error: 'Passcode must be 4–100 characters.' });
-    return;
-  }
-  if (isPasscodeTaken(passcode)) {
-    res.status(409).json({ error: 'That passcode is already used by another member. Passcodes must be unique.' });
-    return;
-  }
-
-  const nowIso = new Date().toISOString();
-  const { hash, salt } = hashPassword(passcode);
-  const newUser: UserRecord = {
-    id: crypto.randomUUID(),
-    name,
-    username: username.slice(0, 60) || name.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 24) || 'vipmember',
-    realIdentity: realIdentity.slice(0, 140),
-    note: note.slice(0, 300),
-    greetingNote: greetingNote.slice(0, 160),
-    avatarColor,
-    status: 'active',
-    passwordHash: hash,
-    passwordSalt: salt,
-    passwordUpdatedAt: nowIso,
-    createdAt: nowIso,
-    lastLoginAt: null,
-    lastReminderAt: nowIso,
-    reminderSnoozedUntil: null,
-    totalDownloads: 0,
-  };
-
-  store.users.unshift(newUser);
-  logActivity('user', store.admin?.name || 'Admin', `Created VIP user "${newUser.name}".`);
-  saveStore(store);
-
-  res.status(201).json({ ok: true, user: serializeUserForAdmin(newUser) });
-});
-
-// Update VIP User (profile, status, passcode reset)
-app.put('/api/admin/users/:id', requireAdmin, (req, res) => {
-  const user = store.users.find((u) => u.id === req.params.id);
-  if (!user) {
-    res.status(404).json({ error: 'User not found.' });
-    return;
-  }
-  const body = req.body || {};
-  if (typeof body.name === 'string' && body.name.trim().length >= 2) {
-    user.name = body.name.trim().slice(0, 80);
-  }
-  if (typeof body.username === 'string') {
-    user.username = body.username.trim().slice(0, 60);
-  }
-  if (typeof body.realIdentity === 'string') {
-    user.realIdentity = body.realIdentity.trim().slice(0, 140);
-  }
-  if (typeof body.note === 'string') {
-    user.note = body.note.trim().slice(0, 300);
-  }
-  if (typeof body.greetingNote === 'string') {
-    user.greetingNote = body.greetingNote.trim().slice(0, 160);
-  }
-  if (typeof body.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.avatarColor)) {
-    user.avatarColor = body.avatarColor;
-  }
-  if (body.status === 'active' || body.status === 'suspended') {
-    user.status = body.status;
-    if (body.status === 'suspended') {
-      store.sessions = store.sessions.filter((s) => !(s.role === 'user' && s.userId === user.id));
-    }
-  }
-  if (typeof body.passcode === 'string' && body.passcode.trim().length > 0) {
-    const newPass = body.passcode.trim();
-    if (newPass.length < 4 || newPass.length > 100) {
-      res.status(400).json({ error: 'Passcode must be 4–100 characters.' });
-      return;
-    }
-    if (isPasscodeTaken(newPass, user.id, false)) {
-      res.status(409).json({ error: 'That passcode is already assigned to someone else.' });
-      return;
-    }
-    const { hash, salt } = hashPassword(newPass);
-    user.passwordHash = hash;
-    user.passwordSalt = salt;
-    user.passwordUpdatedAt = new Date().toISOString();
-    user.lastReminderAt = new Date().toISOString();
-  }
-
-  logActivity('user', store.admin?.name || 'Admin', `Updated VIP user "${user.name}".`);
-  saveStore(store);
-  res.json({ ok: true, user: serializeUserForAdmin(user) });
-});
-
-// Delete VIP User
-app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
-  const idx = store.users.findIndex((u) => u.id === req.params.id);
-  if (idx === -1) {
-    res.status(404).json({ error: 'User not found.' });
-    return;
-  }
-  const [removed] = store.users.splice(idx, 1);
-  store.sessions = store.sessions.filter((s) => !(s.role === 'user' && s.userId === removed.id));
-  for (const file of store.files) {
-    file.hiddenFromUserIds = file.hiddenFromUserIds.filter((id) => id !== removed.id);
-    file.allowedUserIds = file.allowedUserIds.filter((id) => id !== removed.id);
-  }
-  logActivity('user', store.admin?.name || 'Admin', `Deleted VIP user "${removed.name}".`);
-  saveStore(store);
-  res.json({ ok: true });
-});
-
-// Trigger "Still remember password? 😁" check-in reminder
-app.post('/api/admin/reminders/trigger', requireAdmin, (req, res) => {
-  const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId : '';
-  if (targetUserId) {
-    const user = store.users.find((u) => u.id === targetUserId);
     if (!user) {
       res.status(404).json({ error: 'User not found.' });
       return;
     }
-    user.lastReminderAt = null;
+
+    if (!verifyPassword(currentPassword, user.passwordHash, user.passwordSalt)) {
+      res.status(401).json({ error: 'Current passcode is incorrect.' });
+      return;
+    }
+
+    if (isPasscodeTakenInData(meta.admin, users, newPassword, user.id, false)) {
+      res.status(409).json({ error: 'That passcode is unavailable. Please choose a different one.' });
+      return;
+    }
+
+    const { hash, salt } = hashPassword(newPassword);
+    const nowIso = new Date().toISOString();
+    user.passwordHash = hash;
+    user.passwordSalt = salt;
+    user.passwordUpdatedAt = nowIso;
+    user.lastReminderAt = nowIso;
     user.reminderSnoozedUntil = null;
-    logActivity('security', store.admin?.name || 'Admin', `Sent password check-in prompt to "${user.name}".`);
-  } else {
-    for (const user of store.users) {
-      user.lastReminderAt = null;
-      user.reminderSnoozedUntil = null;
-    }
-    logActivity('security', store.admin?.name || 'Admin', 'Sent password check-in prompt to all VIP users.');
-  }
-  saveStore(store);
-  res.json({ ok: true });
-});
-
-// Revoke a session or all user sessions
-app.delete('/api/admin/sessions/:id', requireAdmin, (req, res) => {
-  const targetId = req.params.id;
-  if (targetId === 'all-users') {
-    store.sessions = store.sessions.filter((s) => s.role === 'admin');
-    logActivity('security', store.admin?.name || 'Admin', 'Revoked all active VIP user sessions.');
-    saveStore(store);
+    await Promise.all([saveUser(user), addActivity('security', user.name, 'Changed personal VIP passcode.')]);
     res.json({ ok: true });
-    return;
-  }
-  const before = store.sessions.length;
-  store.sessions = store.sessions.filter((s) => s.id !== targetId);
-  if (store.sessions.length === before) {
-    res.status(404).json({ error: 'Session not found.' });
-    return;
-  }
-  logActivity('security', store.admin?.name || 'Admin', 'Revoked an active login session.');
-  saveStore(store);
-  res.json({ ok: true });
-});
+  })
+);
 
-// Approve or Reject Signup Request
-app.post('/api/admin/signup-requests/:id/review', requireAdmin, (req, res) => {
-  const reqRecord = store.signupRequests.find((r) => r.id === req.params.id);
-  if (!reqRecord) {
-    res.status(404).json({ error: 'Signup request not found.' });
-    return;
-  }
-  const action = req.body?.action;
-  const adminNote = typeof req.body?.adminNote === 'string' ? req.body.adminNote.trim().slice(0, 240) : '';
+// Weekly password check-in
+app.post(
+  '/api/profile/checkin',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, meta, user } = getReqAuth(req);
+    const mode =
+      req.body?.mode === 'verify' ? 'verify' : req.body?.mode === 'snooze' ? 'snooze' : 'confirm';
+    const currentPassword =
+      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword.trim() : '';
+    const nowIso = new Date().toISOString();
 
-  if (action === 'reject') {
-    reqRecord.status = 'rejected';
-    reqRecord.adminNote = adminNote;
-    reqRecord.reviewedAt = new Date().toISOString();
-    logActivity('signup', store.admin?.name || 'Admin', `Rejected request from "${reqRecord.realName}".`);
-    saveStore(store);
-    res.json({ ok: true, request: reqRecord });
-    return;
-  }
+    if (session.role === 'admin' && meta.admin) {
+      if (mode === 'verify' && meta.admin.passwordHash && meta.admin.passwordSalt) {
+        if (!verifyPassword(currentPassword, meta.admin.passwordHash, meta.admin.passwordSalt)) {
+          res.status(401).json({ error: 'That did not match your current passcode.' });
+          return;
+        }
+      }
+      meta.admin.lastReminderAt = nowIso;
+      await saveMeta(meta);
+      res.json({ ok: true, verified: mode === 'verify', reminderDue: false });
+      return;
+    }
 
-  if (action === 'approve') {
+    if (!user) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    if (mode === 'verify') {
+      if (!verifyPassword(currentPassword, user.passwordHash, user.passwordSalt)) {
+        res.status(401).json({
+          error: 'That did not match your current passcode. You can change it in Profile Settings.',
+        });
+        return;
+      }
+      user.lastReminderAt = nowIso;
+      user.reminderSnoozedUntil = null;
+      await Promise.all([
+        saveUser(user),
+        addActivity('auth', user.name, 'Verified passcode during weekly check-in.'),
+      ]);
+      res.json({ ok: true, verified: true, reminderDue: false });
+      return;
+    }
+
+    if (mode === 'snooze') {
+      user.reminderSnoozedUntil = new Date(Date.now() + DAY_MS).toISOString();
+      await saveUser(user);
+      res.json({ ok: true, verified: false, reminderDue: false });
+      return;
+    }
+
+    user.lastReminderAt = nowIso;
+    user.reminderSnoozedUntil = null;
+    await Promise.all([
+      saveUser(user),
+      addActivity('auth', user.name, 'Confirmed remembering passcode on weekly check-in.'),
+    ]);
+    res.json({ ok: true, verified: false, reminderDue: false });
+  })
+);
+
+// ======================== ADMIN ROUTES ========================
+
+app.get(
+  '/api/admin/dashboard',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    res.json(await buildAdminDashboard(meta));
+  })
+);
+
+app.put(
+  '/api/admin/settings',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const body = req.body || {};
+    const vaultName =
+      typeof body.vaultName === 'string' ? body.vaultName.trim() : meta.settings.vaultName;
+    const welcomeSubtitle =
+      typeof body.welcomeSubtitle === 'string'
+        ? body.welcomeSubtitle.trim()
+        : meta.settings.welcomeSubtitle;
+    const signupNotice =
+      typeof body.signupNotice === 'string' ? body.signupNotice.trim() : meta.settings.signupNotice;
+    const reminderIntervalDays = Number(body.reminderIntervalDays);
+    const defaultSessionDays = Number(body.defaultSessionDays);
+    const allowSignups =
+      typeof body.allowSignups === 'boolean' ? body.allowSignups : meta.settings.allowSignups;
+
+    if (vaultName.length < 2 || vaultName.length > 60) {
+      res.status(400).json({ error: 'Vault name must be 2–60 characters.' });
+      return;
+    }
+
+    meta.settings = {
+      vaultName,
+      welcomeSubtitle: welcomeSubtitle.slice(0, 220),
+      signupNotice: signupNotice.slice(0, 320),
+      reminderIntervalDays:
+        Number.isFinite(reminderIntervalDays) && reminderIntervalDays >= 1 && reminderIntervalDays <= 30
+          ? Math.floor(reminderIntervalDays)
+          : meta.settings.reminderIntervalDays,
+      defaultSessionDays:
+        Number.isFinite(defaultSessionDays) && defaultSessionDays >= 1 && defaultSessionDays <= 30
+          ? Math.floor(defaultSessionDays)
+          : meta.settings.defaultSessionDays,
+      allowSignups,
+    };
+
+    await Promise.all([
+      saveMeta(meta),
+      addActivity('settings', meta.admin?.name || 'Admin', `Updated vault settings (${vaultName}).`),
+    ]);
+    res.json({ ok: true, settings: meta.settings });
+  })
+);
+
+app.post(
+  '/api/admin/users',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const realIdentity =
+      typeof req.body?.realIdentity === 'string' ? req.body.realIdentity.trim() : '';
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
+    const greetingNote =
+      typeof req.body?.greetingNote === 'string' ? req.body.greetingNote.trim() : '';
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
-    const customName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+
+    if (name.length < 2 || name.length > 80) {
+      res.status(400).json({ error: 'Name must be 2–80 characters.' });
+      return;
+    }
     if (passcode.length < 4 || passcode.length > 100) {
-      res.status(400).json({ error: 'Assign a passcode of at least 4 characters to approve.' });
+      res.status(400).json({ error: 'Passcode must be 4–100 characters.' });
       return;
     }
-    if (isPasscodeTaken(passcode)) {
-      res.status(409).json({ error: 'That passcode is already assigned. Choose a unique passcode.' });
+
+    const users = await listUsers();
+    if (isPasscodeTakenInData(meta.admin, users, passcode)) {
+      res
+        .status(409)
+        .json({ error: 'That passcode is already used by another member. Passcodes must be unique.' });
       return;
     }
+
+    const avatarColor =
+      typeof req.body?.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(req.body.avatarColor)
+        ? req.body.avatarColor
+        : AVATAR_COLORS[users.length % AVATAR_COLORS.length];
+
     const nowIso = new Date().toISOString();
     const { hash, salt } = hashPassword(passcode);
     const newUser: UserRecord = {
       id: crypto.randomUUID(),
-      name: customName || reqRecord.realName,
-      username: (customName || reqRecord.realName).toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 24) || 'vip',
-      realIdentity: reqRecord.contact,
-      note: reqRecord.note || 'Approved from signup request.',
-      greetingNote: '',
-      avatarColor: AVATAR_COLORS[store.users.length % AVATAR_COLORS.length],
+      name,
+      username:
+        username.slice(0, 60) ||
+        name.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 24) ||
+        'vipmember',
+      realIdentity: realIdentity.slice(0, 140),
+      note: note.slice(0, 300),
+      greetingNote: greetingNote.slice(0, 160),
+      avatarColor,
       status: 'active',
       passwordHash: hash,
       passwordSalt: salt,
@@ -1541,38 +1780,278 @@ app.post('/api/admin/signup-requests/:id/review', requireAdmin, (req, res) => {
       reminderSnoozedUntil: null,
       totalDownloads: 0,
     };
-    store.users.unshift(newUser);
-    reqRecord.status = 'approved';
-    reqRecord.adminNote = adminNote;
-    reqRecord.reviewedAt = nowIso;
-    reqRecord.assignedUserId = newUser.id;
-    logActivity('signup', store.admin?.name || 'Admin', `Approved "${reqRecord.realName}" as VIP member.`);
-    saveStore(store);
-    res.json({ ok: true, request: reqRecord, user: serializeUserForAdmin(newUser) });
-    return;
+
+    await Promise.all([
+      saveUser(newUser),
+      addActivity('user', meta.admin?.name || 'Admin', `Created VIP user "${newUser.name}".`),
+    ]);
+
+    res.status(201).json({ ok: true, user: serializeUserForAdmin(newUser, []) });
+  })
+);
+
+app.put(
+  '/api/admin/users/:id',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const user = await getUserById(req.params.id);
+    if (!user) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    const body = req.body || {};
+    if (typeof body.name === 'string' && body.name.trim().length >= 2) {
+      user.name = body.name.trim().slice(0, 80);
+    }
+    if (typeof body.username === 'string') {
+      user.username = body.username.trim().slice(0, 60);
+    }
+    if (typeof body.realIdentity === 'string') {
+      user.realIdentity = body.realIdentity.trim().slice(0, 140);
+    }
+    if (typeof body.note === 'string') {
+      user.note = body.note.trim().slice(0, 300);
+    }
+    if (typeof body.greetingNote === 'string') {
+      user.greetingNote = body.greetingNote.trim().slice(0, 160);
+    }
+    if (typeof body.avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.avatarColor)) {
+      user.avatarColor = body.avatarColor;
+    }
+    if (body.status === 'active' || body.status === 'suspended') {
+      user.status = body.status;
+      if (body.status === 'suspended') {
+        await deleteSessionsMatching((s) => s.role === 'user' && s.userId === user.id);
+      }
+    }
+    if (typeof body.passcode === 'string' && body.passcode.trim().length > 0) {
+      const newPass = body.passcode.trim();
+      if (newPass.length < 4 || newPass.length > 100) {
+        res.status(400).json({ error: 'Passcode must be 4–100 characters.' });
+        return;
+      }
+      const users = await listUsers();
+      if (isPasscodeTakenInData(meta.admin, users, newPass, user.id, false)) {
+        res.status(409).json({ error: 'That passcode is already assigned to someone else.' });
+        return;
+      }
+      const { hash, salt } = hashPassword(newPass);
+      user.passwordHash = hash;
+      user.passwordSalt = salt;
+      user.passwordUpdatedAt = new Date().toISOString();
+      user.lastReminderAt = new Date().toISOString();
+    }
+
+    await Promise.all([
+      saveUser(user),
+      addActivity('user', meta.admin?.name || 'Admin', `Updated VIP user "${user.name}".`),
+    ]);
+    const sessions = await listSessions();
+    const active = sessions.filter((s) => new Date(s.expiresAt).getTime() > Date.now());
+    res.json({ ok: true, user: serializeUserForAdmin(user, active) });
+  })
+);
+
+app.delete(
+  '/api/admin/users/:id',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const removed = await removeUser(req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    await deleteSessionsMatching((s) => s.role === 'user' && s.userId === removed.id);
+    const files = await listFiles();
+    const affectedFiles = files.filter(
+      (f) => f.hiddenFromUserIds.includes(removed.id) || f.allowedUserIds.includes(removed.id)
+    );
+    await Promise.all(
+      affectedFiles.map((f) => {
+        f.hiddenFromUserIds = f.hiddenFromUserIds.filter((id) => id !== removed.id);
+        f.allowedUserIds = f.allowedUserIds.filter((id) => id !== removed.id);
+        return saveFile(f);
+      })
+    );
+    await addActivity('user', meta.admin?.name || 'Admin', `Deleted VIP user "${removed.name}".`);
+    res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/admin/reminders/trigger',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId : '';
+    if (targetUserId) {
+      const user = await getUserById(targetUserId);
+      if (!user) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      user.lastReminderAt = null;
+      user.reminderSnoozedUntil = null;
+      await Promise.all([
+        saveUser(user),
+        addActivity('security', meta.admin?.name || 'Admin', `Sent password check-in prompt to "${user.name}".`),
+      ]);
+    } else {
+      const users = await listUsers();
+      await Promise.all(
+        users.map((user) => {
+          user.lastReminderAt = null;
+          user.reminderSnoozedUntil = null;
+          return saveUser(user);
+        })
+      );
+      await addActivity(
+        'security',
+        meta.admin?.name || 'Admin',
+        'Sent password check-in prompt to all VIP users.'
+      );
+    }
+    res.json({ ok: true });
+  })
+);
+
+app.delete(
+  '/api/admin/sessions/:id',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const targetId = req.params.id;
+    if (targetId === 'all-users') {
+      await deleteSessionsMatching((s) => s.role === 'user');
+      await addActivity('security', meta.admin?.name || 'Admin', 'Revoked all active VIP user sessions.');
+      res.json({ ok: true });
+      return;
+    }
+    const deleted = await deleteSessionById(targetId);
+    if (!deleted) {
+      res.status(404).json({ error: 'Session not found.' });
+      return;
+    }
+    await addActivity('security', meta.admin?.name || 'Admin', 'Revoked an active login session.');
+    res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/admin/signup-requests/:id/review',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const reqRecord = await getSignupRequestById(req.params.id);
+    if (!reqRecord) {
+      res.status(404).json({ error: 'Signup request not found.' });
+      return;
+    }
+    const action = req.body?.action;
+    const adminNote =
+      typeof req.body?.adminNote === 'string' ? req.body.adminNote.trim().slice(0, 240) : '';
+
+    if (action === 'reject') {
+      reqRecord.status = 'rejected';
+      reqRecord.adminNote = adminNote;
+      reqRecord.reviewedAt = new Date().toISOString();
+      await Promise.all([
+        saveSignupRequest(reqRecord),
+        addActivity('signup', meta.admin?.name || 'Admin', `Rejected request from "${reqRecord.realName}".`),
+      ]);
+      res.json({ ok: true, request: reqRecord });
+      return;
+    }
+
+    if (action === 'approve') {
+      const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+      const customName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      if (passcode.length < 4 || passcode.length > 100) {
+        res.status(400).json({ error: 'Assign a passcode of at least 4 characters to approve.' });
+        return;
+      }
+      const users = await listUsers();
+      if (isPasscodeTakenInData(meta.admin, users, passcode)) {
+        res.status(409).json({ error: 'That passcode is already assigned. Choose a unique passcode.' });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      const { hash, salt } = hashPassword(passcode);
+      const newUser: UserRecord = {
+        id: crypto.randomUUID(),
+        name: customName || reqRecord.realName,
+        username:
+          (customName || reqRecord.realName)
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '')
+            .slice(0, 24) || 'vip',
+        realIdentity: reqRecord.contact,
+        note: reqRecord.note || 'Approved from signup request.',
+        greetingNote: '',
+        avatarColor: AVATAR_COLORS[users.length % AVATAR_COLORS.length],
+        status: 'active',
+        passwordHash: hash,
+        passwordSalt: salt,
+        passwordUpdatedAt: nowIso,
+        createdAt: nowIso,
+        lastLoginAt: null,
+        lastReminderAt: nowIso,
+        reminderSnoozedUntil: null,
+        totalDownloads: 0,
+      };
+      reqRecord.status = 'approved';
+      reqRecord.adminNote = adminNote;
+      reqRecord.reviewedAt = nowIso;
+      reqRecord.assignedUserId = newUser.id;
+      await Promise.all([
+        saveUser(newUser),
+        saveSignupRequest(reqRecord),
+        addActivity('signup', meta.admin?.name || 'Admin', `Approved "${reqRecord.realName}" as VIP member.`),
+      ]);
+      res.json({ ok: true, request: reqRecord, user: serializeUserForAdmin(newUser, []) });
+      return;
+    }
+
+    res.status(400).json({ error: 'Invalid review action.' });
+  })
+);
+
+function parseUploadFields(req: Request, res: Response, next: NextFunction): void {
+  uploadMiddleware.fields([
+    { name: 'apkFile', maxCount: 1 },
+    { name: 'iconFile', maxCount: 1 },
+  ])(req, res, (err: unknown) => {
+    if (err) {
+      const msg = err instanceof Error ? err.message : 'File upload failed.';
+      res.status(400).json({ error: msg });
+      return;
+    }
+    next();
+  });
+}
+
+function iconFileToDataUrl(iconFile: Express.Multer.File): { ok: true; url: string } | { ok: false; error: string } {
+  const ext = path.extname(iconFile.originalname || '').toLowerCase();
+  if (!allowedIconExts.has(ext)) {
+    return { ok: false, error: 'Icon must be a PNG, JPG, or WebP image.' };
   }
+  if (iconFile.size > MAX_INLINE_ICON_BYTES) {
+    return { ok: false, error: 'Uploaded icon must be 400 KB or smaller.' };
+  }
+  const mime = extToMime(ext);
+  return { ok: true, url: `data:${mime};base64,${iconFile.buffer.toString('base64')}` };
+}
 
-  res.status(400).json({ error: 'Invalid review action.' });
-});
-
-// Publish New APK Entry (with optional direct APK upload + custom icon upload)
 app.post(
   '/api/admin/files',
   requireAdmin,
-  (req, res, next) => {
-    uploadMiddleware.fields([
-      { name: 'apkFile', maxCount: 1 },
-      { name: 'iconFile', maxCount: 1 },
-    ])(req, res, (err: unknown) => {
-      if (err) {
-        const msg = err instanceof Error ? err.message : 'File upload failed.';
-        res.status(400).json({ error: msg });
-        return;
-      }
-      next();
-    });
-  },
-  (req, res) => {
+  parseUploadFields,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
     const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
     const apkFile = filesMap.apkFile?.[0];
     const iconFile = filesMap.iconFile?.[0];
@@ -1585,19 +2064,43 @@ app.post(
     const iconUrlInput = typeof req.body?.iconUrl === 'string' ? req.body.iconUrl.trim() : '';
 
     if (name.length < 2 || name.length > 100) {
-      if (apkFile) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
-      if (iconFile) deleteFileSafely(UPLOAD_ICON_DIR, iconFile.filename);
+      if (apkFile?.filename) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
+      if (iconFile?.filename) deleteFileSafely(UPLOAD_ICON_DIR, iconFile.filename);
       res.status(400).json({ error: 'App name must be 2–100 characters.' });
       return;
     }
     if (externalUrl && !isSafeHttpUrl(externalUrl)) {
-      if (apkFile) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
-      if (iconFile) deleteFileSafely(UPLOAD_ICON_DIR, iconFile.filename);
+      if (apkFile?.filename) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
+      if (iconFile?.filename) deleteFileSafely(UPLOAD_ICON_DIR, iconFile.filename);
       res.status(400).json({ error: 'Download link must start with https:// or http://.' });
       return;
     }
-    if (!iconFile && iconUrlInput && !isSafeIconUrl(iconUrlInput)) {
-      if (apkFile) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
+    if (apkFile && (IS_VERCEL || USE_FIRESTORE)) {
+      res.status(400).json({
+        error:
+          'Direct APK uploads are disabled with Firestore/Vercel hosting. Upload your APK to Google Drive, GitHub Releases, or Telegram and paste the link in Download Link.',
+      });
+      return;
+    }
+
+    const existingFiles = await listFiles();
+    let finalIconUrl = iconUrlInput || BUILTIN_ICON_PATHS[existingFiles.length % BUILTIN_ICON_PATHS.length];
+    let storedIconName = '';
+
+    if (iconFile) {
+      if (iconFile.buffer) {
+        const converted = iconFileToDataUrl(iconFile);
+        if (!converted.ok) {
+          res.status(400).json({ error: converted.error });
+          return;
+        }
+        finalIconUrl = converted.url;
+      } else {
+        storedIconName = iconFile.filename;
+        finalIconUrl = `/api/icons/${iconFile.filename}`;
+      }
+    } else if (iconUrlInput && !isSafeIconUrl(iconUrlInput)) {
+      if (apkFile?.filename) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
       res.status(400).json({ error: 'Icon URL must be a valid image URL.' });
       return;
     }
@@ -1609,15 +2112,13 @@ app.post(
       version: version.slice(0, 32) || '1.0.0',
       category: category.slice(0, 40) || 'General',
       description: description.slice(0, 600),
-      iconUrl: iconFile
-        ? `/api/icons/${iconFile.filename}`
-        : iconUrlInput || BUILTIN_ICON_PATHS[store.files.length % BUILTIN_ICON_PATHS.length],
-      storedIconName: iconFile ? iconFile.filename : '',
+      iconUrl: finalIconUrl,
+      storedIconName,
       externalUrl: externalUrl.slice(0, 500),
       directFileName: apkFile ? sanitizeDownloadFilename(apkFile.originalname) : '',
       directFileSize: apkFile ? apkFile.size : 0,
-      storedFileName: apkFile ? apkFile.filename : '',
-      accessMode: 'all_except', // Visible to every user by default!
+      storedFileName: apkFile?.filename || '',
+      accessMode: 'all_except',
       hiddenFromUserIds: [],
       allowedUserIds: [],
       downloadCount: 0,
@@ -1625,43 +2126,32 @@ app.post(
       updatedAt: nowIso,
     };
 
-    store.files.unshift(record);
-    logActivity(
-      'file',
-      store.admin?.name || 'Admin',
-      `Published "${record.name}" (${apkFile ? 'Direct APK' : externalUrl ? 'External link' : 'Entry'}).`
-    );
-    saveStore(store);
+    await Promise.all([
+      saveFile(record),
+      addActivity(
+        'file',
+        meta.admin?.name || 'Admin',
+        `Published "${record.name}" (${record.storedFileName ? 'Direct APK' : externalUrl ? 'External link' : 'Entry'}).`
+      ),
+    ]);
     res.status(201).json({ ok: true, file: serializeFile(record) });
-  }
+  })
 );
 
-// Update APK Entry
 app.put(
   '/api/admin/files/:id',
   requireAdmin,
-  (req, res, next) => {
-    uploadMiddleware.fields([
-      { name: 'apkFile', maxCount: 1 },
-      { name: 'iconFile', maxCount: 1 },
-    ])(req, res, (err: unknown) => {
-      if (err) {
-        const msg = err instanceof Error ? err.message : 'File upload failed.';
-        res.status(400).json({ error: msg });
-        return;
-      }
-      next();
-    });
-  },
-  (req, res) => {
-    const file = store.files.find((f) => f.id === req.params.id);
+  parseUploadFields,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const file = await getFileById(req.params.id);
     const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
     const apkFile = filesMap.apkFile?.[0];
     const iconFile = filesMap.iconFile?.[0];
 
     if (!file) {
-      if (apkFile) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
-      if (iconFile) deleteFileSafely(UPLOAD_ICON_DIR, iconFile.filename);
+      if (apkFile?.filename) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
+      if (iconFile?.filename) deleteFileSafely(UPLOAD_ICON_DIR, iconFile.filename);
       res.status(404).json({ error: 'File not found.' });
       return;
     }
@@ -1682,8 +2172,8 @@ app.put(
     if (typeof body.externalUrl === 'string') {
       const nextUrl = body.externalUrl.trim();
       if (nextUrl && !isSafeHttpUrl(nextUrl)) {
-        if (apkFile) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
-        if (iconFile) deleteFileSafely(UPLOAD_ICON_DIR, iconFile.filename);
+        if (apkFile?.filename) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
+        if (iconFile?.filename) deleteFileSafely(UPLOAD_ICON_DIR, iconFile.filename);
         res.status(400).json({ error: 'Download link must start with https:// or http://.' });
         return;
       }
@@ -1696,15 +2186,32 @@ app.put(
       file.directFileSize = 0;
     }
     if (apkFile) {
+      if (IS_VERCEL || USE_FIRESTORE) {
+        res.status(400).json({
+          error:
+            'Direct APK uploads are disabled with Firestore/Vercel hosting. Paste an external download link instead.',
+        });
+        return;
+      }
       if (file.storedFileName) deleteFileSafely(UPLOAD_APK_DIR, file.storedFileName);
       file.storedFileName = apkFile.filename;
       file.directFileName = sanitizeDownloadFilename(apkFile.originalname);
       file.directFileSize = apkFile.size;
     }
     if (iconFile) {
-      if (file.storedIconName) deleteFileSafely(UPLOAD_ICON_DIR, file.storedIconName);
-      file.storedIconName = iconFile.filename;
-      file.iconUrl = `/api/icons/${iconFile.filename}`;
+      if (iconFile.buffer) {
+        const converted = iconFileToDataUrl(iconFile);
+        if (!converted.ok) {
+          res.status(400).json({ error: converted.error });
+          return;
+        }
+        file.storedIconName = '';
+        file.iconUrl = converted.url;
+      } else {
+        if (file.storedIconName) deleteFileSafely(UPLOAD_ICON_DIR, file.storedIconName);
+        file.storedIconName = iconFile.filename;
+        file.iconUrl = `/api/icons/${iconFile.filename}`;
+      }
     } else if (typeof body.iconUrl === 'string' && body.iconUrl.trim()) {
       const nextIcon = body.iconUrl.trim();
       if (isSafeIconUrl(nextIcon)) {
@@ -1717,83 +2224,84 @@ app.put(
     }
 
     file.updatedAt = new Date().toISOString();
-    logActivity('file', store.admin?.name || 'Admin', `Updated "${file.name}".`);
-    saveStore(store);
+    await Promise.all([
+      saveFile(file),
+      addActivity('file', meta.admin?.name || 'Admin', `Updated "${file.name}".`),
+    ]);
     res.json({ ok: true, file: serializeFile(file) });
-  }
+  })
 );
 
-// Per-user visibility toggle (from the three-dot menu!)
-app.put('/api/admin/files/:id/access', requireAdmin, (req, res) => {
-  const file = store.files.find((f) => f.id === req.params.id);
-  if (!file) {
-    res.status(404).json({ error: 'File not found.' });
-    return;
-  }
-
-  const body = req.body || {};
-  if (body.accessMode === 'all_except' || body.accessMode === 'only_selected') {
-    file.accessMode = body.accessMode;
-  }
-  if (Array.isArray(body.hiddenFromUserIds)) {
-    file.hiddenFromUserIds = body.hiddenFromUserIds.filter((id: unknown) => typeof id === 'string');
-  }
-  if (Array.isArray(body.allowedUserIds)) {
-    file.allowedUserIds = body.allowedUserIds.filter((id: unknown) => typeof id === 'string');
-  }
-
-  if (typeof body.userId === 'string' && typeof body.visible === 'boolean') {
-    const uid = body.userId;
-    if (file.accessMode === 'all_except') {
-      if (body.visible) {
-        file.hiddenFromUserIds = file.hiddenFromUserIds.filter((id) => id !== uid);
-      } else if (!file.hiddenFromUserIds.includes(uid)) {
-        file.hiddenFromUserIds.push(uid);
-      }
-    } else {
-      if (body.visible) {
-        if (!file.allowedUserIds.includes(uid)) file.allowedUserIds.push(uid);
-      } else {
-        file.allowedUserIds = file.allowedUserIds.filter((id) => id !== uid);
-      }
+app.put(
+  '/api/admin/files/:id/access',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const file = await getFileById(req.params.id);
+    if (!file) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
     }
-    const targetUser = store.users.find((u) => u.id === uid);
-    logActivity(
-      'file',
-      store.admin?.name || 'Admin',
-      `${body.visible ? 'Granted' : 'Hid'} "${file.name}" ${body.visible ? 'for' : 'from'} ${targetUser?.name || 'user'}.`
-    );
-  } else {
-    logActivity('file', store.admin?.name || 'Admin', `Updated visibility rules for "${file.name}".`);
-  }
 
-  file.updatedAt = new Date().toISOString();
-  saveStore(store);
-  res.json({ ok: true, file: serializeFile(file) });
+    const body = req.body || {};
+    if (body.accessMode === 'all_except' || body.accessMode === 'only_selected') {
+      file.accessMode = body.accessMode;
+    }
+    if (Array.isArray(body.hiddenFromUserIds)) {
+      file.hiddenFromUserIds = body.hiddenFromUserIds.filter((id: unknown) => typeof id === 'string');
+    }
+    if (Array.isArray(body.allowedUserIds)) {
+      file.allowedUserIds = body.allowedUserIds.filter((id: unknown) => typeof id === 'string');
+    }
+
+    let message = `Updated visibility rules for "${file.name}".`;
+    if (typeof body.userId === 'string' && typeof body.visible === 'boolean') {
+      const uid = body.userId;
+      if (file.accessMode === 'all_except') {
+        if (body.visible) {
+          file.hiddenFromUserIds = file.hiddenFromUserIds.filter((id) => id !== uid);
+        } else if (!file.hiddenFromUserIds.includes(uid)) {
+          file.hiddenFromUserIds.push(uid);
+        }
+      } else {
+        if (body.visible) {
+          if (!file.allowedUserIds.includes(uid)) file.allowedUserIds.push(uid);
+        } else {
+          file.allowedUserIds = file.allowedUserIds.filter((id) => id !== uid);
+        }
+      }
+      const targetUser = await getUserById(uid);
+      message = `${body.visible ? 'Granted' : 'Hid'} "${file.name}" ${body.visible ? 'for' : 'from'} ${targetUser?.name || 'user'}.`;
+    }
+
+    file.updatedAt = new Date().toISOString();
+    await Promise.all([saveFile(file), addActivity('file', meta.admin?.name || 'Admin', message)]);
+    res.json({ ok: true, file: serializeFile(file) });
+  })
+);
+
+app.delete(
+  '/api/admin/files/:id',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const removed = await removeFile(req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    if (removed.storedFileName) deleteFileSafely(UPLOAD_APK_DIR, removed.storedFileName);
+    if (removed.storedIconName) deleteFileSafely(UPLOAD_ICON_DIR, removed.storedIconName);
+    await addActivity('file', meta.admin?.name || 'Admin', `Deleted "${removed.name}".`);
+    res.json({ ok: true });
+  })
+);
+
+// JSON error fallback for API routes
+app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('API Error:', err);
+  const msg = err instanceof Error ? err.message : 'Unexpected server error.';
+  res.status(500).json({ error: msg });
 });
-
-// Delete APK Entry
-app.delete('/api/admin/files/:id', requireAdmin, (req, res) => {
-  const idx = store.files.findIndex((f) => f.id === req.params.id);
-  if (idx === -1) {
-    res.status(404).json({ error: 'File not found.' });
-    return;
-  }
-  const [removed] = store.files.splice(idx, 1);
-  if (removed.storedFileName) deleteFileSafely(UPLOAD_APK_DIR, removed.storedFileName);
-  if (removed.storedIconName) deleteFileSafely(UPLOAD_ICON_DIR, removed.storedIconName);
-  logActivity('file', store.admin?.name || 'Admin', `Deleted "${removed.name}".`);
-  saveStore(store);
-  res.json({ ok: true });
-});
-
-// Vercel serverless entry point.
-// vercel.json rewrites every /api/* request to this function.
-// Vercel's own body parser is turned off so express.json() and multer can read the raw stream.
-export const config = {
-  api: {
-    bodyParser: false,
-  },
-};
 
 export default app;
