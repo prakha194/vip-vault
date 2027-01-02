@@ -4,6 +4,8 @@ import type {
   FileAccessMode,
   PublicVaultConfig,
   SessionInfo,
+  TmdbDetails,
+  TmdbSearchResult,
   UserMetricsResponse,
   VaultFile,
   VaultSettings,
@@ -131,11 +133,23 @@ export const api = {
     });
   },
 
-  updateSettings(settings: VaultSettings): Promise<{ ok: boolean; settings: VaultSettings }> {
+  updateSettings(
+    settings: VaultSettings & { tmdbApiKey?: string; clearTmdbKey?: boolean }
+  ): Promise<{ ok: boolean; settings: VaultSettings }> {
     return requestJson('/api/admin/settings', {
       method: 'PUT',
       body: JSON.stringify(settings),
     });
+  },
+
+  searchTmdb(query: string): Promise<{ results: TmdbSearchResult[] }> {
+    return requestJson(`/api/admin/tmdb/search?q=${encodeURIComponent(query)}`);
+  },
+
+  getTmdbDetails(mediaType: 'movie' | 'tv', tmdbId: number): Promise<{ details: TmdbDetails }> {
+    return requestJson(
+      `/api/admin/tmdb/details?type=${encodeURIComponent(mediaType)}&id=${encodeURIComponent(String(tmdbId))}`
+    );
   },
 
   createUser(payload: {

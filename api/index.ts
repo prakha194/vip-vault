@@ -139,6 +139,17 @@ interface SettingsRecord {
 interface MetaState {
   admin: AdminRecord | null;
   settings: SettingsRecord;
+  tmdbApiKey?: string;
+}
+
+interface MediaDownloadLink {
+  id: string;
+  label: string;
+  url: string;
+  quality?: string;
+  part?: string;
+  season?: number;
+  episode?: number;
 }
 
 interface UserRecord {
@@ -174,6 +185,7 @@ interface UserRecord {
 
 interface FileRecord {
   id: string;
+  fileType?: 'apk' | 'movie' | 'series';
   name: string;
   version: string;
   category: string;
@@ -181,6 +193,10 @@ interface FileRecord {
   iconUrl: string;
   storedIconName: string;
   externalUrl: string;
+  mediaLinks?: MediaDownloadLink[];
+  tmdbId?: number | null;
+  releaseYear?: string;
+  rating?: number | null;
   directFileName: string;
   directFileSize: number;
   storedFileName: string;
@@ -366,9 +382,14 @@ async function getMeta(): Promise<MetaState> {
     return {
       admin: data.admin ?? null,
       settings: { ...defaultSettings(), ...(data.settings || {}) },
+      tmdbApiKey: typeof data.tmdbApiKey === 'string' ? data.tmdbApiKey : '',
     };
   }
-  return { admin: localStore!.admin, settings: localStore!.settings };
+  return {
+    admin: localStore!.admin,
+    settings: localStore!.settings,
+    tmdbApiKey: (localStore as VaultStore & { tmdbApiKey?: string }).tmdbApiKey || '',
+  };
 }
 
 async function saveMeta(meta: MetaState): Promise<void> {
@@ -378,6 +399,7 @@ async function saveMeta(meta: MetaState): Promise<void> {
   }
   localStore!.admin = meta.admin;
   localStore!.settings = meta.settings;
+  (localStore as VaultStore & { tmdbApiKey?: string }).tmdbApiKey = meta.tmdbApiKey || '';
   saveLocalStore(localStore!);
 }
 
@@ -950,29 +972,51 @@ function sanitizeDownloadFilename(name: string): string {
 }
 
 function parseUserAgentLabel(ua: string | undefined): string {
-  if (!ua) return 'Unknown browser';
+  if (!ua) return 'Unknown device';
   const lower = ua.toLowerCase();
-  const os = lower.includes('android')
-    ? 'Android'
-    : lower.includes('iphone') || lower.includes('ipad')
-      ? 'iOS'
-      : lower.includes('mac os')
-        ? 'macOS'
-        : lower.includes('windows')
-          ? 'Windows'
-          : lower.includes('linux')
-            ? 'Linux'
-            : 'Device';
+
+  let os = 'Device';
+  if (lower.includes('android')) {
+    const verMatch = ua.match(/Android\s+(\d+(?:\.\d+)?)/i);
+    os = verMatch ? `Android ${verMatch[1]}` : 'Android';
+  } else if (lower.includes('iphone')) {
+    const verMatch = ua.match(/OS\s+(\d+[_.]\d+)/i);
+    os = verMatch ? `iPhone · iOS ${verMatch[1].replace('_', '.')}` : 'iPhone · iOS';
+  } else if (lower.includes('ipad')) {
+    os = 'iPad · iPadOS';
+  } else if (lower.includes('windows nt 10')) {
+    os = 'Windows 10/11';
+  } else if (lower.includes('windows')) {
+    os = 'Windows';
+  } else if (lower.includes('mac os x')) {
+    os = 'macOS';
+  } else if (lower.includes('linux')) {
+    os = 'Linux';
+  }
+
   const browser = lower.includes('edg/')
     ? 'Edge'
-    : lower.includes('chrome/')
-      ? 'Chrome'
-      : lower.includes('firefox/')
-        ? 'Firefox'
-        : lower.includes('safari/')
-          ? 'Safari'
-          : 'Browser';
-  return `${browser} · ${os}`;
+    : lower.includes('opr/') || lower.includes('opera')
+      ? 'Opera'
+      : lower.includes('samsungbrowser')
+        ? 'Samsung Internet'
+        : lower.includes('chrome/')
+          ? 'Chrome'
+          : lower.includes('firefox/')
+            ? 'Firefox'
+            : lower.includes('safari/')
+              ? 'Safari'
+              : 'Browser';
+
+  const isMobile =
+    lower.includes('mobile') || lower.includes('iphone') || lower.includes('android');
+  const formFactor = lower.includes('ipad') || lower.includes('tablet')
+    ? 'Tablet'
+    : isMobile
+      ? 'Phone'
+      : 'Desktop';
+
+  return `${browser} · ${os} (${formFactor})`;
 }
 
 function parseCookies(req: Request): Record<string, string> {
@@ -1172,15 +1216,77 @@ function serializeAvatar(avatar: AvatarRecord) {
   };
 }
 
+function parseMediaLinks(raw: unknown): MediaDownloadLink[] {
+  let list: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    try {
+      list = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const out: MediaDownloadLink[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const url = typeof obj.url === 'string' ? obj.url.trim() : '';
+    if (!url || !isSafeHttpUrl(url)) continue;
+    const label =
+      typeof obj.label === 'string' && obj.label.trim()
+        ? obj.label.trim().slice(0, 80)
+        : 'Download';
+    const link: MediaDownloadLink = {
+      id:
+        typeof obj.id === 'string' && obj.id.trim()
+          ? obj.id.trim().slice(0, 60)
+          : crypto.randomUUID(),
+      label,
+      url: url.slice(0, 600),
+    };
+    if (typeof obj.quality === 'string' && obj.quality.trim()) {
+      link.quality = obj.quality.trim().slice(0, 30);
+    }
+    if (typeof obj.part === 'string' && obj.part.trim()) {
+      link.part = obj.part.trim().slice(0, 40);
+    }
+    if (typeof obj.season === 'number' && Number.isFinite(obj.season) && obj.season >= 0) {
+      link.season = Math.floor(obj.season);
+    }
+    if (typeof obj.episode === 'number' && Number.isFinite(obj.episode) && obj.episode >= 0) {
+      link.episode = Math.floor(obj.episode);
+    }
+    out.push(link);
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+function buildSettingsResponse(meta: MetaState) {
+  const key = (meta.tmdbApiKey || '').trim();
+  return {
+    ...meta.settings,
+    tmdbConfigured: key.length > 0,
+    tmdbKeyHint: key.length >= 6 ? `••••${key.slice(-4)}` : key.length > 0 ? '••••' : '',
+  };
+}
+
 function serializeFile(file: FileRecord) {
   return {
     id: file.id,
+    fileType: file.fileType || 'apk',
     name: file.name,
     version: file.version,
     category: file.category,
     description: file.description,
     iconUrl: file.iconUrl,
     externalUrl: file.externalUrl,
+    mediaLinks: Array.isArray(file.mediaLinks) ? file.mediaLinks : [],
+    tmdbId: typeof file.tmdbId === 'number' ? file.tmdbId : null,
+    releaseYear: file.releaseYear || '',
+    rating: typeof file.rating === 'number' ? file.rating : null,
     directFileName: file.directFileName,
     directFileSize: file.directFileSize,
     hasDirectFile: Boolean(file.storedFileName),
@@ -1798,12 +1904,17 @@ app.get(
             .filter((file) => user && canUserAccessFile(file, user.id))
             .map((file) => ({
               id: file.id,
+              fileType: file.fileType || 'apk',
               name: file.name,
               version: file.version,
               category: file.category,
               description: file.description,
               iconUrl: file.iconUrl,
               externalUrl: file.externalUrl,
+              mediaLinks: Array.isArray(file.mediaLinks) ? file.mediaLinks : [],
+              tmdbId: typeof file.tmdbId === 'number' ? file.tmdbId : null,
+              releaseYear: file.releaseYear || '',
+              rating: typeof file.rating === 'number' ? file.rating : null,
               directFileName: file.directFileName,
               directFileSize: file.directFileSize,
               hasDirectFile: Boolean(file.storedFileName),
@@ -2263,11 +2374,182 @@ app.put(
       allowSignups,
     };
 
+    if (typeof body.clearTmdbKey === 'boolean' && body.clearTmdbKey) {
+      meta.tmdbApiKey = '';
+    } else if (typeof body.tmdbApiKey === 'string' && body.tmdbApiKey.trim().length > 0) {
+      const nextKey = body.tmdbApiKey.trim();
+      if (nextKey.length < 10 || nextKey.length > 500) {
+        res.status(400).json({ error: 'TMDB API key / Read Access Token looks invalid.' });
+        return;
+      }
+      meta.tmdbApiKey = nextKey;
+    }
+
     await Promise.all([
       saveMeta(meta),
       addActivity('settings', meta.admin?.name || 'Admin', `Updated vault settings (${vaultName}).`),
     ]);
-    res.json({ ok: true, settings: meta.settings });
+    res.json({ ok: true, settings: buildSettingsResponse(meta) });
+  })
+);
+
+// Helper for TMDB API calls (automatically supports both v3 API Key and v4 Read Access Bearer Token)
+async function tmdbFetchJson(apiKey: string, apiPath: string): Promise<Record<string, unknown>> {
+  const key = apiKey.trim();
+  const isV4Token = key.startsWith('eyJ') || key.length > 60;
+  const separator = apiPath.includes('?') ? '&' : '?';
+  const url = isV4Token
+    ? `https://api.themoviedb.org/3${apiPath}`
+    : `https://api.themoviedb.org/3${apiPath}${separator}api_key=${encodeURIComponent(key)}`;
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (isV4Token) {
+    headers.Authorization = `Bearer ${key}`;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const resp = await fetch(url, { headers, signal: ctrl.signal });
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!resp.ok) {
+      const msg =
+        typeof data.status_message === 'string'
+          ? data.status_message
+          : `TMDB returned HTTP ${resp.status}`;
+      throw new Error(msg);
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get(
+  '/api/admin/tmdb/search',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const apiKey = (meta.tmdbApiKey || '').trim();
+    if (!apiKey) {
+      res.status(400).json({
+        error: 'TMDB API key is not configured yet. Add your TMDB API key in Settings first.',
+      });
+      return;
+    }
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (q.length < 2) {
+      res.json({ results: [] });
+      return;
+    }
+    try {
+      const data = await tmdbFetchJson(
+        apiKey,
+        `/search/multi?query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`
+      );
+      const rawResults = Array.isArray(data.results) ? data.results : [];
+      const results = rawResults
+        .filter((item): item is Record<string, unknown> => {
+          if (!item || typeof item !== 'object') return false;
+          const t = (item as Record<string, unknown>).media_type;
+          return t === 'movie' || t === 'tv';
+        })
+        .slice(0, 12)
+        .map((item) => {
+          const mediaType = item.media_type === 'tv' ? ('tv' as const) : ('movie' as const);
+          const dateStr =
+            mediaType === 'tv'
+              ? typeof item.first_air_date === 'string'
+                ? item.first_air_date
+                : ''
+              : typeof item.release_date === 'string'
+                ? item.release_date
+                : '';
+          const posterPath = typeof item.poster_path === 'string' ? item.poster_path : '';
+          return {
+            tmdbId: Number(item.id),
+            mediaType,
+            title: String(mediaType === 'tv' ? item.name || item.original_name || '' : item.title || item.original_title || ''),
+            year: dateStr ? dateStr.slice(0, 4) : '',
+            overview: typeof item.overview === 'string' ? item.overview.slice(0, 400) : '',
+            posterUrl: posterPath ? `https://image.tmdb.org/t/p/w500${posterPath}` : '',
+            rating:
+              typeof item.vote_average === 'number'
+                ? Math.round(item.vote_average * 10) / 10
+                : 0,
+          };
+        });
+      res.json({ results });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to reach TMDB API.',
+      });
+    }
+  })
+);
+
+app.get(
+  '/api/admin/tmdb/details',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const apiKey = (meta.tmdbApiKey || '').trim();
+    if (!apiKey) {
+      res.status(400).json({ error: 'TMDB API key is not configured yet.' });
+      return;
+    }
+    const type = req.query.type === 'tv' ? 'tv' : req.query.type === 'movie' ? 'movie' : '';
+    const idNum = Number(req.query.id);
+    if (!type || !Number.isInteger(idNum) || idNum <= 0) {
+      res.status(400).json({ error: 'Valid type (movie/tv) and TMDB ID are required.' });
+      return;
+    }
+    try {
+      const data = await tmdbFetchJson(apiKey, `/${type}/${idNum}?language=en-US`);
+      const dateStr =
+        type === 'tv'
+          ? typeof data.first_air_date === 'string'
+            ? data.first_air_date
+            : ''
+          : typeof data.release_date === 'string'
+            ? data.release_date
+            : '';
+      const posterPath = typeof data.poster_path === 'string' ? data.poster_path : '';
+      const genres = Array.isArray(data.genres)
+        ? data.genres
+            .map((g) => (g && typeof g === 'object' ? (g as { name?: string }).name : ''))
+            .filter((n): n is string => Boolean(n))
+        : [];
+      const seasons =
+        type === 'tv' && Array.isArray(data.seasons)
+          ? data.seasons
+              .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+              .filter((s) => Number(s.season_number) > 0)
+              .map((s) => ({
+                seasonNumber: Number(s.season_number),
+                name: typeof s.name === 'string' ? s.name : `Season ${s.season_number}`,
+                episodeCount: Number(s.episode_count) || 0,
+              }))
+          : undefined;
+      res.json({
+        details: {
+          tmdbId: Number(data.id),
+          mediaType: type,
+          title: String(type === 'tv' ? data.name || data.original_name || '' : data.title || data.original_title || ''),
+          year: dateStr ? dateStr.slice(0, 4) : '',
+          overview: typeof data.overview === 'string' ? data.overview.slice(0, 600) : '',
+          posterUrl: posterPath ? `https://image.tmdb.org/t/p/w500${posterPath}` : '',
+          rating:
+            typeof data.vote_average === 'number'
+              ? Math.round(data.vote_average * 10) / 10
+              : 0,
+          genres,
+          ...(seasons ? { seasons } : {}),
+        },
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to fetch TMDB details.',
+      });
+    }
   })
 );
 
@@ -2531,8 +2813,23 @@ app.get(
       (a, b) => b.count - a.count || b.lastAt.localeCompare(a.lastAt)
     );
 
+    const userSessions = activeSessions
+      .filter((s) => s.role === 'user' && s.userId === user.id)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map((s) => ({
+        id: s.id,
+        role: s.role,
+        userId: s.userId,
+        userName: user.name,
+        createdAt: s.createdAt,
+        expiresAt: s.expiresAt,
+        lastSeenAt: s.lastSeenAt,
+        userAgentLabel: s.userAgentLabel,
+      }));
+
     res.json({
       user: serializeUserForAdmin(user, activeSessions),
+      sessions: userSessions,
       events,
       summary: {
         totalEvents: events.length,
@@ -2890,17 +3187,43 @@ app.post(
     const apkFile = filesMap.apkFile?.[0];
     const iconFile = filesMap.iconFile?.[0];
 
+    const rawFileType = typeof req.body?.fileType === 'string' ? req.body.fileType.trim() : 'apk';
+    const fileType: 'apk' | 'movie' | 'series' =
+      rawFileType === 'movie' || rawFileType === 'series' ? rawFileType : 'apk';
+    const mediaLinks = parseMediaLinks(req.body?.mediaLinks);
+    const tmdbIdRaw = Number(req.body?.tmdbId);
+    const tmdbId = Number.isInteger(tmdbIdRaw) && tmdbIdRaw > 0 ? tmdbIdRaw : null;
+    const releaseYear =
+      typeof req.body?.releaseYear === 'string' ? req.body.releaseYear.trim().slice(0, 10) : '';
+    const ratingRaw = Number(req.body?.rating);
+    const rating =
+      req.body?.rating !== '' &&
+      req.body?.rating !== undefined &&
+      Number.isFinite(ratingRaw) &&
+      ratingRaw >= 0 &&
+      ratingRaw <= 10
+        ? Math.round(ratingRaw * 10) / 10
+        : null;
+
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const version = typeof req.body?.version === 'string' ? req.body.version.trim() : '';
-    const category = typeof req.body?.category === 'string' ? req.body.category.trim() : 'General';
+    const category =
+      typeof req.body?.category === 'string' && req.body.category.trim()
+        ? req.body.category.trim()
+        : fileType === 'movie'
+          ? 'Movie'
+          : fileType === 'series'
+            ? 'Series'
+            : 'General';
     const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
-    const externalUrl = typeof req.body?.externalUrl === 'string' ? req.body.externalUrl.trim() : '';
+    const rawExternalUrl = typeof req.body?.externalUrl === 'string' ? req.body.externalUrl.trim() : '';
+    const externalUrl = rawExternalUrl || mediaLinks[0]?.url || '';
     const iconUrlInput = typeof req.body?.iconUrl === 'string' ? req.body.iconUrl.trim() : '';
 
     if (name.length < 2 || name.length > 100) {
       if (apkFile?.filename) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
       if (iconFile?.filename) deleteFileSafely(UPLOAD_ICON_DIR, iconFile.filename);
-      res.status(400).json({ error: 'App name must be 2–100 characters.' });
+      res.status(400).json({ error: 'Name / Title must be 2–100 characters.' });
       return;
     }
     if (externalUrl && !isSafeHttpUrl(externalUrl)) {
@@ -2918,7 +3241,9 @@ app.post(
     }
 
     const existingFiles = await listFiles();
-    let finalIconUrl = iconUrlInput || BUILTIN_ICON_PATHS[existingFiles.length % BUILTIN_ICON_PATHS.length];
+    let finalIconUrl =
+      iconUrlInput ||
+      (fileType === 'apk' ? BUILTIN_ICON_PATHS[existingFiles.length % BUILTIN_ICON_PATHS.length] : '');
     let storedIconName = '';
 
     if (iconFile) {
@@ -2935,20 +3260,25 @@ app.post(
       }
     } else if (iconUrlInput && !isSafeIconUrl(iconUrlInput)) {
       if (apkFile?.filename) deleteFileSafely(UPLOAD_APK_DIR, apkFile.filename);
-      res.status(400).json({ error: 'Icon URL must be a valid image URL.' });
+      res.status(400).json({ error: 'Icon / Poster URL must be a valid image URL.' });
       return;
     }
 
     const nowIso = new Date().toISOString();
     const record: FileRecord = {
       id: crypto.randomUUID(),
+      fileType,
       name,
-      version: version.slice(0, 32) || '1.0.0',
+      version: version.slice(0, 32) || (fileType === 'apk' ? '1.0.0' : releaseYear || ''),
       category: category.slice(0, 40) || 'General',
       description: description.slice(0, 600),
       iconUrl: finalIconUrl,
       storedIconName,
-      externalUrl: externalUrl.slice(0, 500),
+      externalUrl: externalUrl.slice(0, 600),
+      mediaLinks,
+      tmdbId,
+      releaseYear,
+      rating,
       directFileName: apkFile ? sanitizeDownloadFilename(apkFile.originalname) : '',
       directFileSize: apkFile ? apkFile.size : 0,
       storedFileName: apkFile?.filename || '',
@@ -2960,13 +3290,11 @@ app.post(
       updatedAt: nowIso,
     };
 
+    const typeLabel =
+      fileType === 'movie' ? 'Movie' : fileType === 'series' ? 'Series' : record.storedFileName ? 'Direct APK' : 'APK';
     await Promise.all([
       saveFile(record),
-      addActivity(
-        'file',
-        meta.admin?.name || 'Admin',
-        `Published "${record.name}" (${record.storedFileName ? 'Direct APK' : externalUrl ? 'External link' : 'Entry'}).`
-      ),
+      addActivity('file', meta.admin?.name || 'Admin', `Published "${record.name}" (${typeLabel}).`),
     ]);
     res.status(201).json({ ok: true, file: serializeFile(record) });
   })
@@ -2991,17 +3319,37 @@ app.put(
     }
 
     const body = req.body || {};
+    if (body.fileType === 'apk' || body.fileType === 'movie' || body.fileType === 'series') {
+      file.fileType = body.fileType;
+    }
     if (typeof body.name === 'string' && body.name.trim().length >= 2) {
       file.name = body.name.trim().slice(0, 100);
     }
     if (typeof body.version === 'string') {
-      file.version = body.version.trim().slice(0, 32) || '1.0.0';
+      file.version = body.version.trim().slice(0, 32);
     }
     if (typeof body.category === 'string') {
       file.category = body.category.trim().slice(0, 40) || 'General';
     }
     if (typeof body.description === 'string') {
       file.description = body.description.trim().slice(0, 600);
+    }
+    if (body.mediaLinks !== undefined) {
+      file.mediaLinks = parseMediaLinks(body.mediaLinks);
+    }
+    if (body.tmdbId !== undefined) {
+      const tid = Number(body.tmdbId);
+      file.tmdbId = Number.isInteger(tid) && tid > 0 ? tid : null;
+    }
+    if (typeof body.releaseYear === 'string') {
+      file.releaseYear = body.releaseYear.trim().slice(0, 10);
+    }
+    if (body.rating !== undefined) {
+      const rVal = Number(body.rating);
+      file.rating =
+        body.rating !== '' && Number.isFinite(rVal) && rVal >= 0 && rVal <= 10
+          ? Math.round(rVal * 10) / 10
+          : null;
     }
     if (typeof body.externalUrl === 'string') {
       const nextUrl = body.externalUrl.trim();
@@ -3011,7 +3359,9 @@ app.put(
         res.status(400).json({ error: 'Download link must start with https:// or http://.' });
         return;
       }
-      file.externalUrl = nextUrl.slice(0, 500);
+      file.externalUrl = (nextUrl || file.mediaLinks?.[0]?.url || '').slice(0, 600);
+    } else if (body.mediaLinks !== undefined && !file.externalUrl && file.mediaLinks?.[0]?.url) {
+      file.externalUrl = file.mediaLinks[0].url;
     }
     if (body.removeDirectFile === 'true' && file.storedFileName) {
       deleteFileSafely(UPLOAD_APK_DIR, file.storedFileName);

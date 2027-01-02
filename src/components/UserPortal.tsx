@@ -4,6 +4,7 @@ import {
   Check,
   Download,
   ExternalLink,
+  Film,
   KeyRound,
   LogOut,
   Menu,
@@ -11,6 +12,8 @@ import {
   Settings,
   ShieldCheck,
   Smile,
+  Star,
+  Tv,
   X,
 } from 'lucide-react';
 import { api, formatFileSize, formatRelativeDate, formatRemainingTime, getInitials } from '../lib/api';
@@ -21,7 +24,7 @@ import {
   sendTelemetryEvent,
 } from '../lib/telemetry';
 import type { ClientDeviceContext } from '../lib/telemetry';
-import type { PublicVaultConfig, SessionInfo, VaultFile } from '../types';
+import type { MediaDownloadLink, PublicVaultConfig, SessionInfo, VaultFile } from '../types';
 import { AppIcon } from './AppIcon';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
 import { VerifiedBadge } from './VerifiedBadge';
@@ -39,6 +42,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
+  const [selectedMedia, setSelectedMedia] = useState<VaultFile | null>(null);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -201,10 +205,42 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
         file.name.toLowerCase().includes(q) ||
         file.description.toLowerCase().includes(q) ||
         file.category.toLowerCase().includes(q) ||
-        file.version.toLowerCase().includes(q)
+        file.version.toLowerCase().includes(q) ||
+        (file.releaseYear || '').toLowerCase().includes(q)
       );
     });
   }, [files, search, category]);
+
+  const apkFiles = useMemo(
+    () => filteredFiles.filter((f) => (f.fileType || 'apk') === 'apk'),
+    [filteredFiles]
+  );
+
+  const mediaFiles = useMemo(
+    () => filteredFiles.filter((f) => f.fileType === 'movie' || f.fileType === 'series'),
+    [filteredFiles]
+  );
+
+  async function handleMediaLinkClick(file: VaultFile, linkLabel: string) {
+    if (isVipUser) {
+      void sendTelemetryEvent({
+        type: 'download',
+        label: `${file.name} — ${linkLabel}`,
+        targetId: file.id,
+      });
+    }
+    try {
+      const res = await api.trackExternalDownload(file.id);
+      setFiles((prev) =>
+        prev.map((f) => (f.id === file.id ? { ...f, downloadCount: res.downloadCount } : f))
+      );
+      setSelectedMedia((prev) =>
+        prev && prev.id === file.id ? { ...prev, downloadCount: res.downloadCount } : prev
+      );
+    } catch {
+      // Allow opening external link anyway
+    }
+  }
 
   async function handleConfirmCheckIn() {
     setCheckInBusy(true);
@@ -538,7 +574,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                     }
                   }
                 }}
-                placeholder="Search apps, versions, or descriptions..."
+                placeholder="Search apps, movies, series, or descriptions..."
                 className="w-full pl-11 pr-4 py-3 rounded-xl bg-[#12151C] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B] transition-colors"
               />
             </div>
@@ -572,10 +608,10 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
           </div>
         </section>
 
-        {/* Attractive APK File Boxes */}
-        <section>
+        {/* APKs at Top + Movies & Series Below */}
+        <div className="space-y-10">
           {error && (
-            <div className="mb-6 px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/25 text-sm text-red-200">
+            <div className="px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/25 text-sm text-red-200">
               {error}
             </div>
           )}
@@ -589,110 +625,376 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                 />
               ))}
             </div>
-          ) : filteredFiles.length === 0 ? (
+          ) : apkFiles.length === 0 && mediaFiles.length === 0 ? (
             <div className="rounded-2xl bg-[#12151C] border border-white/8 p-12 text-center">
               <ShieldCheck className="w-8 h-8 text-[#6B7280] mx-auto mb-3" />
               <h3 className="text-base font-semibold text-[#F2F4F7] mb-1">
-                {search || category !== 'All' ? 'No matching apps found' : 'No releases assigned yet'}
+                {search || category !== 'All' ? 'No matching files found' : 'No releases assigned yet'}
               </h3>
               <p className="text-sm text-[#9CA3AF]">
                 {search || category !== 'All'
                   ? 'Try a different search term or clear your filter.'
-                  : 'When the admin grants you access to APK files, they will appear right here.'}
+                  : 'When the admin grants you access to APKs or movies, they will appear right here.'}
               </p>
             </div>
           ) : (
-            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
-              {filteredFiles.map((file) => (
-                <article
-                  key={file.id}
-                  className="group flex flex-col justify-between rounded-2xl bg-[#12151C] border border-white/8 hover:border-[#CFA35B]/40 p-6 transition-colors"
-                >
-                  <div>
-                    <div className="flex items-start gap-4">
-                      <AppIcon src={file.iconUrl} name={file.name} className="w-16 h-16" />
-                      <div className="min-w-0 flex-1 pt-0.5">
-                        <h3 className="font-display text-lg font-semibold text-[#F2F4F7] leading-snug truncate">
-                          {file.name}
-                        </h3>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#9CA3AF] tabular-nums">
-                          <span>v{file.version}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{file.category}</span>
-                          {file.hasDirectFile && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span>{formatFileSize(file.directFileSize)}</span>
-                            </>
+            <>
+              {/* APK Section (Always Shown First) */}
+              {apkFiles.length > 0 && (
+                <section className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="font-display text-lg font-semibold text-[#F2F4F7]">
+                      APKs
+                    </h2>
+                    <span className="text-xs text-[#9CA3AF] tabular-nums">
+                      {apkFiles.length} {apkFiles.length === 1 ? 'app' : 'apps'}
+                    </span>
+                  </div>
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                    {apkFiles.map((file) => (
+                      <article
+                        key={file.id}
+                        className="group flex flex-col justify-between rounded-2xl bg-[#12151C] border border-white/8 hover:border-[#CFA35B]/40 p-6 transition-colors"
+                      >
+                        <div>
+                          <div className="flex items-start gap-4">
+                            <AppIcon src={file.iconUrl} name={file.name} className="w-16 h-16" />
+                            <div className="min-w-0 flex-1 pt-0.5">
+                              <h3 className="font-display text-lg font-semibold text-[#F2F4F7] leading-snug truncate">
+                                {file.name}
+                              </h3>
+                              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#9CA3AF] tabular-nums">
+                                <span>v{file.version}</span>
+                                <span aria-hidden="true">·</span>
+                                <span>{file.category}</span>
+                                {file.hasDirectFile && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{formatFileSize(file.directFileSize)}</span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          {file.description && (
+                            <p className="mt-4 text-sm text-[#B6BDC9] leading-relaxed line-clamp-3">
+                              {file.description}
+                            </p>
                           )}
                         </div>
-                      </div>
-                    </div>
 
-                    {file.description && (
-                      <p className="mt-4 text-sm text-[#B6BDC9] leading-relaxed line-clamp-3">
-                        {file.description}
-                      </p>
-                    )}
+                        <div className="mt-6 pt-4 border-t border-white/8 space-y-2.5">
+                          <div className="flex items-center justify-between text-[11px] text-[#7D8596] tabular-nums">
+                            <span>Updated {formatRelativeDate(file.updatedAt)}</span>
+                            <span>{file.downloadCount} downloads</span>
+                          </div>
+
+                          {file.hasDirectFile || file.externalUrl ? (
+                            <div className="flex items-center gap-2.5">
+                              {file.hasDirectFile && (
+                                <a
+                                  href={`/api/files/${encodeURIComponent(file.id)}/download`}
+                                  onClick={() => {
+                                    if (isVipUser) {
+                                      void sendTelemetryEvent({
+                                        type: 'download',
+                                        label: `Downloaded APK: ${file.name}`,
+                                        targetId: file.id,
+                                      });
+                                    }
+                                  }}
+                                  className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Download APK</span>
+                                </a>
+                              )}
+                              {file.externalUrl && (
+                                <a
+                                  href={file.externalUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={() => {
+                                    void handleExternalDownload(file);
+                                  }}
+                                  className={`inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
+                                    file.hasDirectFile
+                                      ? 'bg-[#1A202C] text-[#E5E7EB] border border-white/10 hover:border-white/25'
+                                      : 'flex-1 bg-[#CFA35B] text-[#0B0D11] hover:bg-[#DFB772]'
+                                  }`}
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                  <span>{file.hasDirectFile ? 'Mirror' : 'Open Link'}</span>
+                                </a>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="py-2.5 px-4 rounded-xl bg-[#0B0D11] border border-white/8 text-center text-xs text-[#6B7280]">
+                              Release link not attached yet
+                            </div>
+                          )}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* Movies & Series Section (Shown Below APKs) */}
+              {mediaFiles.length > 0 && (
+                <section className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="font-display text-lg font-semibold text-[#F2F4F7] flex items-center gap-2">
+                      <Film className="w-5 h-5 text-[#CFA35B]" />
+                      Movies &amp; Series
+                    </h2>
+                    <span className="text-xs text-[#9CA3AF] tabular-nums">
+                      {mediaFiles.length} {mediaFiles.length === 1 ? 'title' : 'titles'}
+                    </span>
                   </div>
 
-                  <div className="mt-6 pt-4 border-t border-white/8 space-y-2.5">
-                    <div className="flex items-center justify-between text-[11px] text-[#7D8596] tabular-nums">
-                      <span>Updated {formatRelativeDate(file.updatedAt)}</span>
-                      <span>{file.downloadCount} downloads</span>
-                    </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-5">
+                    {mediaFiles.map((item) => {
+                      const isSeries = item.fileType === 'series';
+                      const linkCount =
+                        item.mediaLinks?.length || (item.externalUrl ? 1 : 0);
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedMedia(item);
+                            if (isVipUser) {
+                              void sendTelemetryEvent({
+                                type: 'click',
+                                label: `Viewed ${isSeries ? 'Series' : 'Movie'}: ${item.name}`,
+                                targetId: item.id,
+                              });
+                            }
+                          }}
+                          className="group text-left rounded-2xl bg-[#12151C] border border-white/8 hover:border-[#CFA35B]/50 overflow-hidden transition-colors flex flex-col"
+                        >
+                          <div className="relative aspect-[2/3] w-full bg-[#181C26] overflow-hidden">
+                            {item.iconUrl ? (
+                              <img
+                                src={item.iconUrl}
+                                alt={item.name}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover group-hover:scale-103 transition-transform duration-300"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex items-center justify-center text-[#4B5563]">
+                                {isSeries ? <Tv className="w-8 h-8" /> : <Film className="w-8 h-8" />}
+                              </div>
+                            )}
+                            <span
+                              className={`absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md text-[10px] font-semibold uppercase backdrop-blur-sm ${
+                                isSeries
+                                  ? 'bg-sky-500/80 text-white'
+                                  : 'bg-black/75 text-[#CFA35B]'
+                              }`}
+                            >
+                              {isSeries ? 'Series' : 'Movie'}
+                            </span>
+                            {typeof item.rating === 'number' && item.rating > 0 && (
+                              <span className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/75 text-[10px] font-semibold text-[#CFA35B] tabular-nums">
+                                <Star className="w-2.5 h-2.5 fill-current" />
+                                {item.rating}
+                              </span>
+                            )}
+                          </div>
 
-                    {file.hasDirectFile || file.externalUrl ? (
-                      <div className="flex items-center gap-2.5">
-                        {file.hasDirectFile && (
-                          <a
-                            href={`/api/files/${encodeURIComponent(file.id)}/download`}
-                            onClick={() => {
-                              if (isVipUser) {
-                                void sendTelemetryEvent({
-                                  type: 'download',
-                                  label: `Downloaded APK: ${file.name}`,
-                                  targetId: file.id,
-                                });
-                              }
-                            }}
-                            className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>Download APK</span>
-                          </a>
-                        )}
-                        {file.externalUrl && (
-                          <a
-                            href={file.externalUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            onClick={() => {
-                              void handleExternalDownload(file);
-                            }}
-                            className={`inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
-                              file.hasDirectFile
-                                ? 'bg-[#1A202C] text-[#E5E7EB] border border-white/10 hover:border-white/25'
-                                : 'flex-1 bg-[#CFA35B] text-[#0B0D11] hover:bg-[#DFB772]'
-                            }`}
-                          >
-                            <ExternalLink className="w-3.5 h-3.5" />
-                            <span>{file.hasDirectFile ? 'Mirror' : 'Open Link'}</span>
-                          </a>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="py-2.5 px-4 rounded-xl bg-[#0B0D11] border border-white/8 text-center text-xs text-[#6B7280]">
-                        Release link not attached yet
-                      </div>
-                    )}
+                          <div className="p-3.5 space-y-1.5 flex-1 flex flex-col justify-between">
+                            <div>
+                              <h3 className="font-display text-sm font-semibold text-[#F2F4F7] line-clamp-1">
+                                {item.name}
+                              </h3>
+                              <div className="text-[11px] text-[#9CA3AF] truncate mt-0.5 tabular-nums">
+                                {item.releaseYear ? `${item.releaseYear} · ` : ''}
+                                {item.category}
+                              </div>
+                            </div>
+                            <div className="pt-2 border-t border-white/6 flex items-center justify-between text-[11px]">
+                              <span className="text-[#CFA35B] font-medium tabular-nums">
+                                {linkCount} {isSeries ? 'ep/pack' : linkCount === 1 ? 'link' : 'links'}
+                              </span>
+                              <span className="text-[#6B7280] tabular-nums">{item.downloadCount} dl</span>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
-                </article>
-              ))}
-            </div>
+                </section>
+              )}
+            </>
           )}
-        </section>
+        </div>
       </main>
+
+      {/* Movie / Series Details & Download Links Modal */}
+      {selectedMedia && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelectedMedia(null);
+          }}
+        >
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-[#12151C] border border-white/12 shadow-2xl">
+            <div className="sticky top-0 z-10 bg-[#12151C]/95 backdrop-blur-md px-5 py-4 border-b border-white/8 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase shrink-0 ${
+                    selectedMedia.fileType === 'series'
+                      ? 'bg-sky-500/20 text-sky-300'
+                      : 'bg-[#CFA35B]/20 text-[#CFA35B]'
+                  }`}
+                >
+                  {selectedMedia.fileType === 'series' ? 'Series' : 'Movie'}
+                </span>
+                <h2 className="font-display text-base font-semibold text-[#F2F4F7] truncate">
+                  {selectedMedia.name}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedMedia(null)}
+                aria-label="Close"
+                className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5">
+              <div className="flex gap-4">
+                <div className="w-24 h-36 rounded-xl overflow-hidden border border-white/10 bg-[#0B0D11] shrink-0 flex items-center justify-center">
+                  {selectedMedia.iconUrl ? (
+                    <img
+                      src={selectedMedia.iconUrl}
+                      alt={selectedMedia.name}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : selectedMedia.fileType === 'series' ? (
+                    <Tv className="w-8 h-8 text-[#6B7280]" />
+                  ) : (
+                    <Film className="w-8 h-8 text-[#6B7280]" />
+                  )}
+                </div>
+                <div className="min-w-0 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[#9CA3AF] tabular-nums">
+                    {selectedMedia.releaseYear && <span>{selectedMedia.releaseYear}</span>}
+                    {typeof selectedMedia.rating === 'number' && selectedMedia.rating > 0 && (
+                      <span className="inline-flex items-center gap-1 text-[#CFA35B] font-semibold">
+                        <Star className="w-3 h-3 fill-current" />
+                        {selectedMedia.rating}
+                      </span>
+                    )}
+                    <span>{selectedMedia.category}</span>
+                  </div>
+                  {selectedMedia.description && (
+                    <p className="text-xs text-[#CBD2DC] leading-relaxed">
+                      {selectedMedia.description}
+                    </p>
+                  )}
+                  <div className="text-[11px] text-[#6B7280] tabular-nums pt-1">
+                    {selectedMedia.downloadCount} downloads · Updated {formatRelativeDate(selectedMedia.updatedAt)}
+                  </div>
+                </div>
+              </div>
+
+              {/* Download Links (grouped by season for series) */}
+              <div className="space-y-3 pt-3 border-t border-white/8">
+                <div className="text-xs font-semibold text-[#F2F4F7]">Download Links</div>
+                {(() => {
+                  const links: MediaDownloadLink[] =
+                    selectedMedia.mediaLinks && selectedMedia.mediaLinks.length > 0
+                      ? selectedMedia.mediaLinks
+                      : selectedMedia.externalUrl
+                        ? [{ id: 'default', label: 'Open Download Link', url: selectedMedia.externalUrl }]
+                        : [];
+
+                  if (links.length === 0) {
+                    return (
+                      <div className="py-4 px-4 rounded-xl bg-[#0B0D11] border border-white/8 text-center text-xs text-[#6B7280]">
+                        No download links attached yet.
+                      </div>
+                    );
+                  }
+
+                  if (selectedMedia.fileType === 'series') {
+                    const seasonMap = new Map<number, MediaDownloadLink[]>();
+                    for (const l of links) {
+                      const s = l.season || 1;
+                      const list = seasonMap.get(s) || [];
+                      list.push(l);
+                      seasonMap.set(s, list);
+                    }
+                    const seasons = [...seasonMap.entries()].sort((a, b) => a[0] - b[0]);
+                    return (
+                      <div className="space-y-4">
+                        {seasons.map(([seasonNum, seasonLinks]) => (
+                          <div key={seasonNum} className="space-y-2">
+                            <div className="text-[11px] font-semibold text-[#CFA35B] uppercase tracking-wider">
+                              Season {seasonNum}
+                            </div>
+                            <div className="grid sm:grid-cols-2 gap-2">
+                              {seasonLinks
+                                .slice()
+                                .sort((a, b) => (a.episode ?? 0) - (b.episode ?? 0))
+                                .map((l) => (
+                                  <a
+                                    key={l.id}
+                                    href={l.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={() => void handleMediaLinkClick(selectedMedia, l.label)}
+                                    className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#0B0D11] border border-white/10 hover:border-[#CFA35B] text-xs font-medium text-[#F2F4F7] transition-colors"
+                                  >
+                                    <span className="truncate">
+                                      {l.label}
+                                      {l.quality ? ` · ${l.quality}` : ''}
+                                    </span>
+                                    <Download className="w-3.5 h-3.5 text-[#CFA35B] shrink-0" />
+                                  </a>
+                                ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div className="space-y-2">
+                      {links.map((l) => (
+                        <a
+                          key={l.id}
+                          href={l.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => void handleMediaLinkClick(selectedMedia, l.label)}
+                          className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#CFA35B] text-[#0B0D11] hover:bg-[#DFB772] text-xs font-semibold transition-colors"
+                        >
+                          <span className="truncate">
+                            {l.label}
+                            {l.quality ? ` · ${l.quality}` : ''}
+                          </span>
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        </a>
+                      ))}
+                    </div>
+                  );
+                })()}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {profileOpen && (
         <ProfileSettingsModal

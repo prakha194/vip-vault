@@ -5,6 +5,8 @@ export interface VaultSettings {
   reminderIntervalDays: number;
   defaultSessionDays: number;
   allowSignups: boolean;
+  tmdbConfigured?: boolean;
+  tmdbKeyHint?: string;
 }
 
 export interface PublicVaultConfig {
@@ -77,15 +79,53 @@ export interface VipUser {
 }
 
 export type FileAccessMode = 'all_except' | 'only_selected';
+export type VaultFileType = 'apk' | 'movie' | 'series';
+
+export interface MediaDownloadLink {
+  id: string;
+  label: string;
+  url: string;
+  quality?: string;
+  part?: string;
+  season?: number;
+  episode?: number;
+}
+
+export interface TmdbSearchResult {
+  tmdbId: number;
+  mediaType: 'movie' | 'tv';
+  title: string;
+  year: string;
+  overview: string;
+  posterUrl: string;
+  rating: number;
+}
+
+export interface TmdbDetails {
+  tmdbId: number;
+  mediaType: 'movie' | 'tv';
+  title: string;
+  year: string;
+  overview: string;
+  posterUrl: string;
+  rating: number;
+  genres: string[];
+  seasons?: { seasonNumber: number; name: string; episodeCount: number }[];
+}
 
 export interface VaultFile {
   id: string;
+  fileType?: VaultFileType;
   name: string;
   version: string;
   category: string;
   description: string;
   iconUrl: string;
   externalUrl: string;
+  mediaLinks?: MediaDownloadLink[];
+  tmdbId?: number | null;
+  releaseYear?: string;
+  rating?: number | null;
   directFileName: string;
   directFileSize: number;
   hasDirectFile: boolean;
@@ -141,6 +181,7 @@ export interface UserTelemetryEvent {
 
 export interface UserMetricsResponse {
   user: VipUser;
+  sessions: ActiveSessionRecord[];
   events: UserTelemetryEvent[];
   summary: {
     totalEvents: number;

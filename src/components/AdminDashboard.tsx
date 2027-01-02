@@ -13,6 +13,7 @@ import {
   Download,
   Edit3,
   ExternalLink,
+  Film,
   FolderArchive,
   Image as ImageIcon,
   KeyRound,
@@ -20,6 +21,7 @@ import {
   Lock,
   LogOut,
   MapPin,
+  MonitorSmartphone,
   MoreVertical,
   MousePointerClick,
   Plus,
@@ -28,7 +30,9 @@ import {
   Settings,
   ShieldCheck,
   Smile,
+  Star,
   Trash2,
+  Tv,
   Upload,
   UserCheck,
   UserPlus,
@@ -55,6 +59,7 @@ import type {
   TelemetryEventType,
   UserMetricsResponse,
   VaultFile,
+  VaultFileType,
   VaultSettings,
   VipUser,
 } from '../types';
@@ -120,8 +125,9 @@ export function AdminDashboard({
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
 
-  // Search filters
+  // Search & category filters
   const [fileSearch, setFileSearch] = useState('');
+  const [fileTypeFilter, setFileTypeFilter] = useState<'all' | 'apk' | 'media'>('all');
   const [userSearch, setUserSearch] = useState('');
 
   // Per-user metrics detail page state
@@ -135,9 +141,14 @@ export function AdminDashboard({
   const [openMenuFileId, setOpenMenuFileId] = useState<string | null>(null);
   const [openMenuAvatarId, setOpenMenuAvatarId] = useState<string | null>(null);
   const [fileModalOpen, setFileModalOpen] = useState(false);
+  const [fileModalInitialType, setFileModalInitialType] = useState<VaultFileType>('apk');
   const [editingFile, setEditingFile] = useState<VaultFile | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [profileTab, setProfileTab] = useState<'profile' | 'password'>('profile');
+
+  // TMDB settings state
+  const [tmdbKeyInput, setTmdbKeyInput] = useState('');
+  const [savingTmdb, setSavingTmdb] = useState(false);
 
   // Avatar library publish form state
   const [newAvatarLabel, setNewAvatarLabel] = useState('');
@@ -266,15 +277,20 @@ export function AdminDashboard({
   const filteredFiles = useMemo(() => {
     if (!data) return [];
     const q = fileSearch.trim().toLowerCase();
-    if (!q) return data.files;
-    return data.files.filter(
-      (f) =>
+    return data.files.filter((f) => {
+      const fType = f.fileType || 'apk';
+      if (fileTypeFilter === 'apk' && fType !== 'apk') return false;
+      if (fileTypeFilter === 'media' && fType === 'apk') return false;
+      if (!q) return true;
+      return (
         f.name.toLowerCase().includes(q) ||
         f.description.toLowerCase().includes(q) ||
         f.category.toLowerCase().includes(q) ||
-        f.version.toLowerCase().includes(q)
-    );
-  }, [data, fileSearch]);
+        f.version.toLowerCase().includes(q) ||
+        (f.releaseYear || '').toLowerCase().includes(q)
+      );
+    });
+  }, [data, fileSearch, fileTypeFilter]);
 
   const filteredUsers = useMemo(() => {
     if (!data) return [];
@@ -661,6 +677,44 @@ export function AdminDashboard({
     }
   }
 
+  async function handleSaveTmdbKey(e: FormEvent) {
+    e.preventDefault();
+    if (!settingsDraft || !tmdbKeyInput.trim()) return;
+    setSavingTmdb(true);
+    try {
+      const res = await api.updateSettings({
+        ...settingsDraft,
+        tmdbApiKey: tmdbKeyInput.trim(),
+      });
+      setSettingsDraft(res.settings);
+      setData((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+      setTmdbKeyInput('');
+      showToast('TMDB API key saved securely on server.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not save TMDB API key.');
+    } finally {
+      setSavingTmdb(false);
+    }
+  }
+
+  async function handleClearTmdbKey() {
+    if (!settingsDraft) return;
+    setSavingTmdb(true);
+    try {
+      const res = await api.updateSettings({
+        ...settingsDraft,
+        clearTmdbKey: true,
+      });
+      setSettingsDraft(res.settings);
+      setData((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+      showToast('TMDB API key removed.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not remove TMDB API key.');
+    } finally {
+      setSavingTmdb(false);
+    }
+  }
+
   async function handleSyncSnapshot() {
     if (!data?.admin) return;
     setSyncingCloud(true);
@@ -689,7 +743,7 @@ export function AdminDashboard({
 
   const navItems: { id: AdminTab; label: string; icon: typeof LayoutDashboard; count?: number }[] = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { id: 'files', label: 'APK Vault', icon: FolderArchive, count: data?.stats.publishedFiles },
+    { id: 'files', label: 'Files', icon: FolderArchive, count: data?.stats.publishedFiles },
     { id: 'users', label: 'VIP Users', icon: Users, count: data?.stats.totalUsers },
     { id: 'avatars', label: 'Profile Pics', icon: ImageIcon, count: data?.avatars?.length },
     {
@@ -813,13 +867,13 @@ export function AdminDashboard({
             <button
               type="button"
               onClick={() => {
-                setEditingFile(null);
-                setFileModalOpen(true);
+                setSelectedUserId(null);
+                setTab('files');
               }}
               className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>Upload APK</span>
+              <span>Files Publish</span>
             </button>
             <button
               type="button"
@@ -892,12 +946,14 @@ export function AdminDashboard({
                       </div>
                     </div>
                     <div className="rounded-xl bg-[#12151C] border border-white/8 p-5">
-                      <div className="text-xs text-[#9CA3AF]">Published APKs</div>
+                      <div className="text-xs text-[#9CA3AF]">Published Files</div>
                       <div className="mt-2 font-display text-3xl font-semibold text-[#F2F4F7] tabular-nums">
                         {data.stats.publishedFiles}
                       </div>
                       <div className="mt-1 text-[11px] text-[#6B7280] tabular-nums">
-                        {data.stats.totalDownloads} total downloads
+                        {data.files.filter((f) => (f.fileType || 'apk') === 'apk').length} APKs ·{' '}
+                        {data.files.filter((f) => (f.fileType || 'apk') !== 'apk').length} Movies/Series ·{' '}
+                        {data.stats.totalDownloads} dl
                       </div>
                     </div>
                     <div className="rounded-xl bg-[#12151C] border border-white/8 p-5">
@@ -923,13 +979,13 @@ export function AdminDashboard({
                     <button
                       type="button"
                       onClick={() => {
-                        setEditingFile(null);
-                        setFileModalOpen(true);
+                        setSelectedUserId(null);
+                        setTab('files');
                       }}
                       className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors"
                     >
                       <Plus className="w-3.5 h-3.5" />
-                      Upload APK Release
+                      Files Publish
                     </button>
                     <button
                       type="button"
@@ -989,47 +1045,127 @@ export function AdminDashboard({
                 </div>
               )}
 
-              {/* APK VAULT / FILES TAB */}
+              {/* FILES TAB (APKs + MOVIES / SERIES) */}
               {tab === 'files' && (
                 <div className="space-y-5" ref={menuContainerRef}>
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="relative flex-1 max-w-md">
-                      <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="search"
-                        value={fileSearch}
-                        onChange={(e) => setFileSearch(e.target.value)}
-                        placeholder="Search published APK files..."
-                        className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#12151C] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B]"
-                      />
+                  <div className="flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingFile(null);
+                          setFileModalInitialType('apk');
+                          setFileModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Publish APK
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingFile(null);
+                          setFileModalInitialType('movie');
+                          setFileModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#12151C] border border-[#CFA35B]/40 text-xs font-semibold text-[#F3E2C2] hover:bg-[#CFA35B]/15 transition-colors whitespace-nowrap"
+                      >
+                        <Film className="w-3.5 h-3.5 text-[#CFA35B]" />
+                        Publish Movie / Series
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="relative flex-1 max-w-md">
+                        <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="search"
+                          value={fileSearch}
+                          onChange={(e) => setFileSearch(e.target.value)}
+                          placeholder="Search APKs, movies, or series..."
+                          className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#12151C] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B]"
+                        />
+                      </div>
+
+                      <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#12151C] border border-white/8 self-start">
+                        <button
+                          type="button"
+                          onClick={() => setFileTypeFilter('all')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap ${
+                            fileTypeFilter === 'all' ? 'bg-[#1D2432] text-[#F2F4F7]' : 'text-[#9CA3AF]'
+                          }`}
+                        >
+                          All ({data.files.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setFileTypeFilter('apk')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap ${
+                            fileTypeFilter === 'apk' ? 'bg-[#1D2432] text-[#F2F4F7]' : 'text-[#9CA3AF]'
+                          }`}
+                        >
+                          APKs ({data.files.filter((f) => (f.fileType || 'apk') === 'apk').length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setFileTypeFilter('media')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap ${
+                            fileTypeFilter === 'media' ? 'bg-[#1D2432] text-[#F2F4F7]' : 'text-[#9CA3AF]'
+                          }`}
+                        >
+                          Movies/Series ({data.files.filter((f) => (f.fileType || 'apk') !== 'apk').length})
+                        </button>
+                      </div>
                     </div>
                     <p className="text-xs text-[#9CA3AF]">
-                      Tap the <strong className="text-[#E5E7EB]">⋮</strong> menu on any file to toggle individual user access.
+                      Tap the <strong className="text-[#E5E7EB]">⋮</strong> menu on any APK, Movie, or Series to toggle individual user access.
                     </p>
                   </div>
 
                   {filteredFiles.length === 0 ? (
                     <div className="rounded-xl bg-[#12151C] border border-white/8 p-12 text-center">
                       <FolderArchive className="w-8 h-8 text-[#6B7280] mx-auto mb-3" />
-                      <h3 className="text-base font-semibold text-[#F2F4F7] mb-1">No APK files yet</h3>
+                      <h3 className="text-base font-semibold text-[#F2F4F7] mb-1">
+                        {fileTypeFilter === 'media' ? 'No movies or series yet' : 'No files published yet'}
+                      </h3>
                       <p className="text-sm text-[#9CA3AF] mb-5">
-                        Publish your first APK with an icon, description, direct file, or download link.
+                        Publish APKs or search TMDB to add Movies &amp; Series with download links.
                       </p>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingFile(null);
-                          setFileModalOpen(true);
-                        }}
-                        className="px-4 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772]"
-                      >
-                        Upload First APK
-                      </button>
+                      <div className="flex flex-wrap items-center justify-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingFile(null);
+                            setFileModalInitialType('apk');
+                            setFileModalOpen(true);
+                          }}
+                          className="px-4 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772]"
+                        >
+                          Publish First APK
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingFile(null);
+                            setFileModalInitialType('movie');
+                            setFileModalOpen(true);
+                          }}
+                          className="px-4 py-2.5 rounded-lg bg-[#161B25] border border-white/15 text-xs font-semibold text-[#F2F4F7] hover:border-[#CFA35B]/50"
+                        >
+                          Publish Movie / Series
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-5">
                       {filteredFiles.map((file) => {
                         const menuOpen = openMenuFileId === file.id;
+                        const fType = file.fileType || 'apk';
+                        const isMedia = fType === 'movie' || fType === 'series';
+                        const linkCount = isMedia
+                          ? file.mediaLinks?.length || (file.externalUrl ? 1 : 0)
+                          : 0;
                         return (
                           <article
                             key={file.id}
@@ -1038,13 +1174,51 @@ export function AdminDashboard({
                             <div>
                               <div className="flex items-start justify-between gap-3">
                                 <div className="flex items-start gap-3.5 min-w-0">
-                                  <AppIcon src={file.iconUrl} name={file.name} className="w-14 h-14" />
+                                  {isMedia ? (
+                                    <div className="w-12 h-[72px] rounded-lg overflow-hidden border border-white/10 bg-[#0B0D11] flex items-center justify-center shrink-0">
+                                      {file.iconUrl ? (
+                                        <img
+                                          src={file.iconUrl}
+                                          alt={file.name}
+                                          referrerPolicy="no-referrer"
+                                          className="w-full h-full object-cover"
+                                        />
+                                      ) : fType === 'series' ? (
+                                        <Tv className="w-5 h-5 text-[#CFA35B]" />
+                                      ) : (
+                                        <Film className="w-5 h-5 text-[#CFA35B]" />
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <AppIcon src={file.iconUrl} name={file.name} className="w-14 h-14" />
+                                  )}
                                   <div className="min-w-0 pt-0.5">
-                                    <h3 className="font-display text-base font-semibold text-[#F2F4F7] truncate">
+                                    <div className="flex items-center gap-1.5">
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase shrink-0 ${
+                                          fType === 'series'
+                                            ? 'bg-sky-500/15 text-sky-300'
+                                            : fType === 'movie'
+                                              ? 'bg-purple-500/15 text-purple-300'
+                                              : 'bg-[#CFA35B]/15 text-[#CFA35B]'
+                                        }`}
+                                      >
+                                        {fType}
+                                      </span>
+                                      {isMedia && typeof file.rating === 'number' && file.rating > 0 && (
+                                        <span className="inline-flex items-center gap-0.5 text-[10px] text-[#CFA35B] tabular-nums">
+                                          <Star className="w-2.5 h-2.5 fill-current" />
+                                          {file.rating}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <h3 className="font-display text-base font-semibold text-[#F2F4F7] truncate mt-1">
                                       {file.name}
                                     </h3>
-                                    <div className="mt-0.5 text-xs text-[#9CA3AF] tabular-nums">
-                                      v{file.version} · {file.category}
+                                    <div className="mt-0.5 text-xs text-[#9CA3AF] tabular-nums truncate">
+                                      {isMedia
+                                        ? `${file.releaseYear || '—'} · ${file.category}`
+                                        : `v${file.version} · ${file.category}`}
                                     </div>
                                     <div className="mt-1 text-[11px] text-[#CFA35B] tabular-nums">
                                       Reach: {summarizeFileReach(file, data.users.length)}
@@ -1077,11 +1251,13 @@ export function AdminDashboard({
 
                             <div className="mt-5 pt-3.5 border-t border-white/8 flex items-center justify-between gap-3 text-[11px] text-[#7D8596] tabular-nums">
                               <div className="truncate">
-                                {file.hasDirectFile
-                                  ? `${formatFileSize(file.directFileSize)} · Direct`
-                                  : file.externalUrl
-                                    ? 'External link'
-                                    : 'No link attached'}
+                                {isMedia
+                                  ? `${linkCount} ${linkCount === 1 ? 'link' : 'links'}`
+                                  : file.hasDirectFile
+                                    ? `${formatFileSize(file.directFileSize)} · Direct`
+                                    : file.externalUrl
+                                      ? 'External link'
+                                      : 'No link attached'}
                               </div>
                               <div className="flex items-center gap-2 shrink-0">
                                 <span>{file.downloadCount} dl</span>
@@ -1366,7 +1542,16 @@ export function AdminDashboard({
                           </button>
                         </div>
 
-                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-3 border-t border-white/8 text-xs">
+                        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 pt-3 border-t border-white/8 text-xs">
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
+                            <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
+                              <KeyRound className="w-3.5 h-3.5 text-[#CFA35B]" />
+                              Last Login
+                            </div>
+                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums">
+                              {formatExactTime(userMetrics.user.lastLoginAt)}
+                            </div>
+                          </div>
                           <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
                             <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
                               <Clock className="w-3.5 h-3.5 text-[#CFA35B]" />
@@ -1405,7 +1590,7 @@ export function AdminDashboard({
                               )}
                             </div>
                           </div>
-                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 col-span-2 lg:col-span-1">
                             <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
                               <Wifi className="w-3.5 h-3.5 text-[#5B8FB9]" />
                               Carrier / Network
@@ -1454,6 +1639,57 @@ export function AdminDashboard({
                           </div>
                         </div>
                       </div>
+
+                      {/* Login Devices & Active Sessions */}
+                      <section className="rounded-xl bg-[#12151C] border border-white/8 overflow-hidden">
+                        <div className="px-5 py-3.5 border-b border-white/8 flex items-center justify-between gap-2">
+                          <h3 className="text-sm font-semibold text-[#F2F4F7] flex items-center gap-2">
+                            <MonitorSmartphone className="w-4 h-4 text-[#CFA35B]" />
+                            Login Devices &amp; Active Sessions
+                          </h3>
+                          <span className="text-[11px] text-[#6B7280] tabular-nums">
+                            {userMetrics.sessions?.length || 0} active
+                          </span>
+                        </div>
+                        {!userMetrics.sessions || userMetrics.sessions.length === 0 ? (
+                          <div className="p-6 text-center text-xs text-[#6B7280]">
+                            No active sessions right now. Last login:{' '}
+                            {formatExactTime(userMetrics.user.lastLoginAt)}
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-white/6">
+                            {userMetrics.sessions.map((s) => (
+                              <div
+                                key={s.id}
+                                className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                              >
+                                <div className="space-y-1 min-w-0">
+                                  <div className="font-semibold text-[#F2F4F7] flex items-center gap-2">
+                                    <MonitorSmartphone className="w-3.5 h-3.5 text-[#5B8FB9] shrink-0" />
+                                    <span className="truncate">{s.userAgentLabel}</span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#9CA3AF] tabular-nums">
+                                    <span>Logged in: {formatExactTime(s.createdAt)}</span>
+                                    <span>· Last seen: {formatRelativeDate(s.lastSeenAt)}</span>
+                                    <span>· Expires: {formatRemainingTime(s.expiresAt)}</span>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void handleRevokeSession(s.id).then(() =>
+                                      loadUserMetrics(userMetrics.user.id, true)
+                                    );
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg bg-[#0B0D11] border border-red-500/25 text-[11px] font-medium text-red-300 hover:bg-red-500/10 self-start sm:self-center shrink-0"
+                                >
+                                  Revoke Session
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </section>
 
                       {/* Top Searches & Most Clicked */}
                       <div className="grid lg:grid-cols-2 gap-5">
@@ -2434,6 +2670,65 @@ export function AdminDashboard({
                         </button>
                       </div>
                     </div>
+
+                    {/* TMDB API Integration Card */}
+                    <form
+                      onSubmit={handleSaveTmdbKey}
+                      className="rounded-xl bg-[#12151C] border border-white/8 p-6 space-y-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5">
+                          <Film className="w-4 h-4 text-[#CFA35B]" />
+                          <h3 className="text-sm font-semibold text-[#F2F4F7]">TMDB API Key</h3>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                            data.settings.tmdbConfigured
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                              : 'bg-white/5 text-[#9CA3AF] border border-white/10'
+                          }`}
+                        >
+                          {data.settings.tmdbConfigured
+                            ? `Connected ${data.settings.tmdbKeyHint || ''}`
+                            : 'Not set'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                        Paste your free TMDB <strong className="text-[#E5E7EB]">v3 API Key</strong> or <strong className="text-[#E5E7EB]">v4 Read Access Token</strong> to search movies &amp; web series and auto-fill posters, genres, ratings, and seasons. Stored securely on the server only — never sent to users.
+                      </p>
+                      <input
+                        type="password"
+                        value={tmdbKeyInput}
+                        onChange={(e) => setTmdbKeyInput(e.target.value)}
+                        placeholder={
+                          data.settings.tmdbConfigured
+                            ? 'Enter new key to replace current...'
+                            : 'Paste TMDB API Key or Bearer Token'
+                        }
+                        className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-xs font-mono text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                      />
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        {data.settings.tmdbConfigured ? (
+                          <button
+                            type="button"
+                            disabled={savingTmdb}
+                            onClick={() => void handleClearTmdbKey()}
+                            className="px-3 py-2 rounded-lg text-xs text-red-300 hover:bg-red-500/10 disabled:opacity-50"
+                          >
+                            Remove Key
+                          </button>
+                        ) : (
+                          <span />
+                        )}
+                        <button
+                          type="submit"
+                          disabled={savingTmdb || !tmdbKeyInput.trim()}
+                          className="px-4 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] disabled:opacity-50"
+                        >
+                          {savingTmdb ? 'Saving...' : 'Save TMDB Key'}
+                        </button>
+                      </div>
+                    </form>
                   </div>
                 </div>
               )}
@@ -2716,6 +3011,12 @@ export function AdminDashboard({
       {fileModalOpen && (
         <FileEditorModal
           editingFile={editingFile}
+          initialFileType={fileModalInitialType}
+          tmdbConfigured={Boolean(data?.settings.tmdbConfigured)}
+          onOpenSettings={() => {
+            setSelectedUserId(null);
+            setTab('settings');
+          }}
           onClose={() => {
             setFileModalOpen(false);
             setEditingFile(null);
