@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Clock,
   CloudUpload,
+  Code2,
   Copy,
   Download,
   Edit3,
@@ -64,6 +65,7 @@ import type {
   VipUser,
 } from '../types';
 import { AppIcon } from './AppIcon';
+import { AVATAR_HTML_EXAMPLES, AvatarDisplay } from './AvatarDisplay';
 import { FileEditorModal } from './FileEditorModal';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
 import { VerifiedBadge } from './VerifiedBadge';
@@ -150,9 +152,17 @@ export function AdminDashboard({
   const [tmdbKeyInput, setTmdbKeyInput] = useState('');
   const [savingTmdb, setSavingTmdb] = useState(false);
 
+  // Confirmation modals (Files & Activity Logs)
+  const [confirmDeleteFile, setConfirmDeleteFile] = useState<VaultFile | null>(null);
+  const [deletingFile, setDeletingFile] = useState(false);
+  const [confirmDeleteLogId, setConfirmDeleteLogId] = useState<string | 'ALL' | null>(null);
+  const [deletingLog, setDeletingLog] = useState(false);
+
   // Avatar library publish form state
+  const [avatarMode, setAvatarMode] = useState<'image' | 'html'>('image');
   const [newAvatarLabel, setNewAvatarLabel] = useState('');
   const [newAvatarUrl, setNewAvatarUrl] = useState('');
+  const [newAvatarHtml, setNewAvatarHtml] = useState('');
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [avatarSaving, setAvatarSaving] = useState(false);
   const [avatarFormError, setAvatarFormError] = useState('');
@@ -169,6 +179,7 @@ export function AdminDashboard({
   const [uPasscode, setUPasscode] = useState('');
   const [uColor, setUColor] = useState(AVATAR_COLORS[0]);
   const [uAvatarUrl, setUAvatarUrl] = useState('');
+  const [uAvatarHtml, setUAvatarHtml] = useState('');
   const [uSaving, setUSaving] = useState(false);
   const [uError, setUError] = useState('');
 
@@ -315,6 +326,7 @@ export function AdminDashboard({
     setUPasscode(generatePasscode());
     setUColor(AVATAR_COLORS[(data?.users.length || 0) % AVATAR_COLORS.length]);
     setUAvatarUrl('');
+    setUAvatarHtml('');
     setUError('');
     setUserModalOpen(true);
   }
@@ -329,6 +341,7 @@ export function AdminDashboard({
     setUPasscode('');
     setUColor(user.avatarColor || AVATAR_COLORS[0]);
     setUAvatarUrl(user.avatarUrl || '');
+    setUAvatarHtml(user.avatarHtml || '');
     setUError('');
     setUserModalOpen(true);
   }
@@ -347,6 +360,7 @@ export function AdminDashboard({
           greetingNote: uGreeting.trim(),
           avatarColor: uColor,
           avatarUrl: uAvatarUrl,
+          avatarHtml: uAvatarHtml,
           ...(uPasscode.trim() ? { passcode: uPasscode.trim() } : {}),
         });
         showToast(`Updated ${uName.trim()}.`);
@@ -360,6 +374,7 @@ export function AdminDashboard({
           passcode: uPasscode.trim(),
           avatarColor: uColor,
           avatarUrl: uAvatarUrl || undefined,
+          avatarHtml: uAvatarHtml || undefined,
         });
         showToast(`Created VIP user ${uName.trim()}. Passcode ready to copy.`);
       }
@@ -425,8 +440,13 @@ export function AdminDashboard({
       setAvatarFormError('Please enter a short label for this profile picture.');
       return;
     }
-    if (!newAvatarUrl.trim()) {
+    const trimmedHtml = avatarMode === 'html' ? newAvatarHtml.trim() : '';
+    if (avatarMode === 'image' && !newAvatarUrl.trim()) {
       setAvatarFormError('Upload an image or paste an image URL first.');
+      return;
+    }
+    if (avatarMode === 'html' && !trimmedHtml && !newAvatarUrl.trim()) {
+      setAvatarFormError('Add HTML/CSS frame code or pick an example snippet first.');
       return;
     }
     setAvatarSaving(true);
@@ -434,10 +454,12 @@ export function AdminDashboard({
       const res = await api.createAvatar({
         label: newAvatarLabel.trim(),
         imageUrl: newAvatarUrl.trim(),
+        customHtml: trimmedHtml || undefined,
       });
       setData((prev) => (prev ? { ...prev, avatars: [res.avatar, ...prev.avatars] } : prev));
       setNewAvatarLabel('');
       setNewAvatarUrl('');
+      setNewAvatarHtml('');
       showToast(`Published profile pic "${res.avatar.label}".`);
     } catch (err) {
       setAvatarFormError(err instanceof Error ? err.message : 'Could not publish profile picture.');
@@ -609,13 +631,45 @@ export function AdminDashboard({
   }
 
   async function handleDeleteFile(file: VaultFile) {
+    setDeletingFile(true);
     try {
       await api.deleteFile(file.id);
       setOpenMenuFileId(null);
+      setConfirmDeleteFile(null);
       showToast(`Deleted "${file.name}".`);
       await loadDashboard();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Delete failed.');
+    } finally {
+      setDeletingFile(false);
+    }
+  }
+
+  async function handleConfirmDeleteLog() {
+    if (!confirmDeleteLogId) return;
+    setDeletingLog(true);
+    try {
+      if (confirmDeleteLogId === 'ALL') {
+        await api.clearActivityLogs();
+        setData((prev) => (prev ? { ...prev, activityLogs: [] } : prev));
+        showToast('Cleared all activity logs.');
+      } else {
+        await api.deleteActivityLog(confirmDeleteLogId);
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                activityLogs: prev.activityLogs.filter((l) => l.id !== confirmDeleteLogId),
+              }
+            : prev
+        );
+        showToast('Deleted log entry.');
+      }
+      setConfirmDeleteLogId(null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not delete log.');
+    } finally {
+      setDeletingLog(false);
     }
   }
 
@@ -847,7 +901,7 @@ export function AdminDashboard({
       </aside>
 
       {/* Main Workspace */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 overflow-x-hidden">
         {/* Top Bar */}
         <header className="sticky top-0 z-30 h-16 bg-[#0B0D11]/90 backdrop-blur-md border-b border-white/8 px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
@@ -1348,20 +1402,15 @@ export function AdminDashboard({
                                           className="px-4 py-2.5 flex items-center justify-between gap-3"
                                         >
                                           <div className="flex items-center gap-2.5 min-w-0">
-                                            <div
-                                              className="w-6 h-6 rounded-md text-[10px] font-semibold text-[#0B0D11] flex items-center justify-center shrink-0 overflow-hidden"
-                                              style={{ backgroundColor: user.avatarColor }}
-                                            >
-                                              {user.avatarUrl ? (
-                                                <img
-                                                  src={user.avatarUrl}
-                                                  alt={user.name}
-                                                  className="w-full h-full object-cover"
-                                                />
-                                              ) : (
-                                                getInitials(user.name)
-                                              )}
-                                            </div>
+                                            <AvatarDisplay
+                                              src={user.avatarUrl}
+                                              html={user.avatarHtml}
+                                              name={user.name}
+                                              color={user.avatarColor}
+                                              className="w-6 h-6"
+                                              textClassName="text-[10px]"
+                                              roundedClass="rounded-md"
+                                            />
                                             <div className="min-w-0">
                                               <div className="text-xs font-medium text-[#F2F4F7] flex items-center gap-1">
                                                 <span className="truncate">{user.name}</span>
@@ -1411,7 +1460,10 @@ export function AdminDashboard({
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => void handleDeleteFile(file)}
+                                    onClick={() => {
+                                      setOpenMenuFileId(null);
+                                      setConfirmDeleteFile(file);
+                                    }}
                                     className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-medium text-red-300 hover:bg-red-500/10"
                                   >
                                     <Trash2 className="w-3.5 h-3.5" />
@@ -1485,20 +1537,15 @@ export function AdminDashboard({
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                           <div className="flex items-center gap-4 min-w-0">
                             <div className="relative shrink-0">
-                              <div
-                                className="w-14 h-14 rounded-xl text-base font-semibold text-[#0B0D11] flex items-center justify-center overflow-hidden ring-1 ring-white/10"
-                                style={{ backgroundColor: userMetrics.user.avatarColor }}
-                              >
-                                {userMetrics.user.avatarUrl ? (
-                                  <img
-                                    src={userMetrics.user.avatarUrl}
-                                    alt={userMetrics.user.name}
-                                    className="w-full h-full object-cover"
-                                  />
-                                ) : (
-                                  getInitials(userMetrics.user.name)
-                                )}
-                              </div>
+                              <AvatarDisplay
+                                src={userMetrics.user.avatarUrl}
+                                html={userMetrics.user.avatarHtml}
+                                name={userMetrics.user.name}
+                                color={userMetrics.user.avatarColor}
+                                className="w-14 h-14 ring-1 ring-white/10"
+                                textClassName="text-base"
+                                roundedClass="rounded-xl"
+                              />
                               <span
                                 title={userMetrics.user.isOnline ? 'Online now' : 'Offline'}
                                 className={`w-3.5 h-3.5 rounded-full border-2 border-[#12151C] absolute -bottom-0.5 -right-0.5 ${
@@ -1542,31 +1589,31 @@ export function AdminDashboard({
                           </button>
                         </div>
 
-                        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 pt-3 border-t border-white/8 text-xs">
-                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
+                        <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3 pt-3 border-t border-white/8 text-xs min-w-0">
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0">
                             <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
-                              <KeyRound className="w-3.5 h-3.5 text-[#CFA35B]" />
-                              Last Login
+                              <KeyRound className="w-3.5 h-3.5 text-[#CFA35B] shrink-0" />
+                              <span className="truncate">Last Login</span>
                             </div>
-                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums">
+                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums break-words">
                               {formatExactTime(userMetrics.user.lastLoginAt)}
                             </div>
                           </div>
-                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0">
                             <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
-                              <Clock className="w-3.5 h-3.5 text-[#CFA35B]" />
-                              Last Opened
+                              <Clock className="w-3.5 h-3.5 text-[#CFA35B] shrink-0" />
+                              <span className="truncate">Last Opened</span>
                             </div>
-                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums">
+                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums break-words">
                               {formatExactTime(userMetrics.user.lastOnlineAt)}
                             </div>
                           </div>
-                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0">
                             <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
-                              <Clock className="w-3.5 h-3.5 text-[#9CA3AF]" />
-                              Last Exited
+                              <Clock className="w-3.5 h-3.5 text-[#9CA3AF] shrink-0" />
+                              <span className="truncate">Last Exited</span>
                             </div>
-                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums">
+                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums break-words">
                               {userMetrics.user.isOnline
                                 ? '--'
                                 : formatExactTime(
@@ -1574,54 +1621,65 @@ export function AdminDashboard({
                                   )}
                             </div>
                           </div>
-                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6">
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0">
                             <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
                               {userMetrics.user.lastBatteryCharging ? (
-                                <BatteryCharging className="w-3.5 h-3.5 text-emerald-400" />
+                                <BatteryCharging className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                               ) : (
-                                <BatteryMedium className="w-3.5 h-3.5 text-[#CFA35B]" />
+                                <BatteryMedium className="w-3.5 h-3.5 text-[#CFA35B] shrink-0" />
                               )}
-                              Last Battery
+                              <span className="truncate">Last Battery</span>
                             </div>
-                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums">
+                            <div className="mt-1 font-medium text-[#F2F4F7] tabular-nums break-words">
                               {formatBatteryLabel(
                                 userMetrics.user.lastBatteryPercent,
                                 userMetrics.user.lastBatteryCharging
                               )}
                             </div>
                           </div>
-                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 col-span-2 lg:col-span-1">
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0 col-span-2 lg:col-span-1">
                             <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
-                              <Wifi className="w-3.5 h-3.5 text-[#5B8FB9]" />
-                              Carrier / Network
+                              <MonitorSmartphone className="w-3.5 h-3.5 text-[#CFA35B] shrink-0" />
+                              <span className="truncate">Device / Model</span>
                             </div>
-                            <div className="mt-1 font-medium text-[#F2F4F7] truncate">
+                            <div className="mt-1 font-medium text-[#F2F4F7] break-words">
+                              {userMetrics.user.lastDeviceLabel ||
+                                userMetrics.sessions?.[0]?.userAgentLabel ||
+                                'Unavailable'}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0 col-span-2 lg:col-span-1">
+                            <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
+                              <Wifi className="w-3.5 h-3.5 text-[#5B8FB9] shrink-0" />
+                              <span className="truncate">Carrier / Network</span>
+                            </div>
+                            <div className="mt-1 font-medium text-[#F2F4F7] break-words">
                               {userMetrics.user.lastNetworkLabel || 'Unavailable'}
                             </div>
                             {userMetrics.user.lastLocationLabel && (
-                              <div className="text-[11px] text-[#9CA3AF] truncate mt-0.5 flex items-center gap-1">
+                              <div className="text-[11px] text-[#9CA3AF] break-words mt-0.5 flex items-center gap-1">
                                 <MapPin className="w-3 h-3 shrink-0" />
-                                {userMetrics.user.lastLocationLabel}
+                                <span className="min-w-0 break-words">{userMetrics.user.lastLocationLabel}</span>
                               </div>
                             )}
                           </div>
                         </div>
 
-                        <p className="text-[11px] text-[#6B7280] leading-relaxed">
-                          Note: Browsers block APN/SIM slot access for privacy, so carrier/ISP (e.g., Jio, Airtel, Vi, BSNL, or Wi-Fi ISP) is detected via IP lookup without saving raw IP addresses. Battery % is available on supporting browsers (like Android Chrome). Auto-refreshes every 10s.
+                        <p className="text-[11px] text-[#6B7280] leading-relaxed break-words">
+                          Note: Browsers block APN/SIM slot access for privacy, so carrier/ISP (e.g., Jio, Airtel, Vi, BSNL, or Wi-Fi ISP) is detected via IP lookup without saving raw IP addresses. Hardware phone model (e.g., SM-S928B, Pixel 8 Pro) &amp; battery % are reported on supporting browsers like Android Chrome. Auto-refreshes every 10s.
                         </p>
                       </section>
 
                       {/* KPI Strip */}
-                      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                        <div className="rounded-xl bg-[#12151C] border border-white/8 p-4">
-                          <div className="text-xs text-[#9CA3AF]">Searches</div>
+                      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 min-w-0">
+                        <div className="rounded-xl bg-[#12151C] border border-white/8 p-4 min-w-0">
+                          <div className="text-xs text-[#9CA3AF] truncate">Searches</div>
                           <div className="mt-1.5 font-display text-2xl font-semibold text-[#F2F4F7] tabular-nums">
                             {userMetrics.summary.totalSearches}
                           </div>
                         </div>
-                        <div className="rounded-xl bg-[#12151C] border border-white/8 p-4">
-                          <div className="text-xs text-[#9CA3AF]">Clicks &amp; Downloads</div>
+                        <div className="rounded-xl bg-[#12151C] border border-white/8 p-4 min-w-0">
+                          <div className="text-xs text-[#9CA3AF] truncate">Clicks &amp; Downloads</div>
                           <div className="mt-1.5 font-display text-2xl font-semibold text-[#CFA35B] tabular-nums">
                             {userMetrics.summary.totalClicks}
                           </div>
@@ -1915,20 +1973,15 @@ export function AdminDashboard({
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                             <div className="flex items-center gap-3.5 min-w-0">
                               <div className="relative shrink-0">
-                                <div
-                                  className="w-10 h-10 rounded-lg text-xs font-semibold text-[#0B0D11] flex items-center justify-center overflow-hidden"
-                                  style={{ backgroundColor: user.avatarColor }}
-                                >
-                                  {user.avatarUrl ? (
-                                    <img
-                                      src={user.avatarUrl}
-                                      alt={user.name}
-                                      className="w-full h-full object-cover"
-                                    />
-                                  ) : (
-                                    getInitials(user.name)
-                                  )}
-                                </div>
+                                <AvatarDisplay
+                                  src={user.avatarUrl}
+                                  html={user.avatarHtml}
+                                  name={user.name}
+                                  color={user.avatarColor}
+                                  className="w-10 h-10"
+                                  textClassName="text-xs"
+                                  roundedClass="rounded-lg"
+                                />
                                 <span
                                   title={user.isOnline ? 'Online now' : 'Offline'}
                                   className={`w-2.5 h-2.5 rounded-full border-2 border-[#12151C] absolute -bottom-0.5 -right-0.5 ${
@@ -2068,13 +2121,41 @@ export function AdminDashboard({
                     onSubmit={handlePublishAvatar}
                     className="rounded-xl bg-[#12151C] border border-white/8 p-5 space-y-4"
                   >
-                    <div>
-                      <h2 className="font-display text-base font-semibold text-[#F2F4F7]">
-                        Publish Profile Picture
-                      </h2>
-                      <p className="text-xs text-[#9CA3AF] mt-0.5">
-                        Published pics appear in users’ Profile Settings. Use the <strong className="text-[#E5E7EB]">⋮</strong> menu on any pic to toggle visibility per user or set it directly for someone.
-                      </p>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <h2 className="font-display text-base font-semibold text-[#F2F4F7]">
+                          Publish Profile Picture
+                        </h2>
+                        <p className="text-xs text-[#9CA3AF] mt-0.5">
+                          Upload a static image or build an animated HTML/CSS frame. Use <strong className="text-[#E5E7EB]">⋮</strong> on any pic to control user access.
+                        </p>
+                      </div>
+                      <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#0B0D11] border border-white/10 self-start">
+                        <button
+                          type="button"
+                          onClick={() => setAvatarMode('image')}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                            avatarMode === 'image'
+                              ? 'bg-[#1D2432] text-[#F2F4F7]'
+                              : 'text-[#9CA3AF] hover:text-[#F2F4F7]'
+                          }`}
+                        >
+                          <ImageIcon className="w-3.5 h-3.5 text-[#CFA35B]" />
+                          Image
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAvatarMode('html')}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                            avatarMode === 'html'
+                              ? 'bg-[#1D2432] text-[#F2F4F7]'
+                              : 'text-[#9CA3AF] hover:text-[#F2F4F7]'
+                          }`}
+                        >
+                          <Code2 className="w-3.5 h-3.5 text-[#CFA35B]" />
+                          HTML / Animated
+                        </button>
+                      </div>
                     </div>
 
                     {avatarFormError && (
@@ -2085,18 +2166,20 @@ export function AdminDashboard({
 
                     <div className="flex flex-col sm:flex-row gap-4 items-start">
                       <div className="w-20 h-20 rounded-xl bg-[#0B0D11] border border-white/10 flex items-center justify-center overflow-hidden shrink-0">
-                        {newAvatarUrl ? (
-                          <img
+                        {(avatarMode === 'html' && newAvatarHtml.trim()) || newAvatarUrl ? (
+                          <AvatarDisplay
                             src={newAvatarUrl}
-                            alt="Preview"
-                            className="w-full h-full object-cover"
+                            html={avatarMode === 'html' ? newAvatarHtml : ''}
+                            name={newAvatarLabel || 'Preview'}
+                            className="w-20 h-20"
+                            roundedClass="rounded-xl"
                           />
                         ) : (
                           <ImageIcon className="w-6 h-6 text-[#4B5563]" />
                         )}
                       </div>
 
-                      <div className="flex-1 w-full space-y-3">
+                      <div className="flex-1 w-full space-y-3 min-w-0">
                         <div className="grid sm:grid-cols-2 gap-3">
                           <div>
                             <label className="block text-xs font-medium text-[#CBD2DC] mb-1">
@@ -2107,13 +2190,14 @@ export function AdminDashboard({
                               maxLength={60}
                               value={newAvatarLabel}
                               onChange={(e) => setNewAvatarLabel(e.target.value)}
-                              placeholder="e.g. Gold Crown"
+                              placeholder={avatarMode === 'html' ? 'e.g. Gold Spin Frame' : 'e.g. Gold Crown'}
                               className="w-full px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/10 text-xs text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
                             />
                           </div>
                           <div>
                             <label className="block text-xs font-medium text-[#CBD2DC] mb-1">
-                              Image URL <span className="text-[#6B7280]">(or upload below)</span>
+                              {avatarMode === 'html' ? 'Base Image URL for {{IMAGE}}' : 'Image URL'}{' '}
+                              <span className="text-[#6B7280]">(or upload below)</span>
                             </label>
                             <input
                               type="url"
@@ -2124,6 +2208,44 @@ export function AdminDashboard({
                             />
                           </div>
                         </div>
+
+                        {avatarMode === 'html' && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="text-xs font-medium text-[#CBD2DC]">
+                                HTML / CSS Code <span className="text-[#6B7280]">(sandboxed · scripts stripped)</span>
+                              </label>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {AVATAR_HTML_EXAMPLES.map((ex) => (
+                                  <button
+                                    key={ex.name}
+                                    type="button"
+                                    onClick={() => {
+                                      setNewAvatarHtml(ex.html);
+                                      if (!newAvatarLabel.trim()) setNewAvatarLabel(ex.name);
+                                    }}
+                                    className="px-2 py-1 rounded-md bg-[#0B0D11] border border-white/10 hover:border-[#CFA35B]/60 text-[10px] font-medium text-[#CFA35B]"
+                                  >
+                                    {ex.name}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <textarea
+                              rows={6}
+                              value={newAvatarHtml}
+                              onChange={(e) => setNewAvatarHtml(e.target.value)}
+                              spellCheck={false}
+                              placeholder={`Paste HTML + CSS here. Use {{IMAGE}} inside <img src="{{IMAGE}}" /> to insert the uploaded/URL pic.
+
+Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`}
+                              className="w-full px-3.5 py-2.5 rounded-lg bg-[#07090D] border border-white/12 text-[11px] leading-relaxed font-mono text-emerald-200 placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B] resize-y"
+                            />
+                            <p className="text-[10px] text-[#6B7280]">
+                              Rendered safely inside a sandboxed iframe (sandbox=&quot;&quot;). Full CSS @keyframes, gradients &amp; glow animations work with zero JavaScript risk.
+                            </p>
+                          </div>
+                        )}
 
                         <div className="flex flex-wrap items-center gap-2.5">
                           <input
@@ -2143,12 +2265,15 @@ export function AdminDashboard({
                             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/12 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/50 disabled:opacity-50"
                           >
                             <Upload className="w-3.5 h-3.5 text-[#CFA35B]" />
-                            {avatarUploading ? 'Resizing...' : 'Upload Image'}
+                            {avatarUploading ? 'Resizing...' : avatarMode === 'html' ? 'Upload Base Image' : 'Upload Image'}
                           </button>
-                          {newAvatarUrl && (
+                          {(newAvatarUrl || newAvatarHtml) && (
                             <button
                               type="button"
-                              onClick={() => setNewAvatarUrl('')}
+                              onClick={() => {
+                                setNewAvatarUrl('');
+                                setNewAvatarHtml('');
+                              }}
                               className="px-3 py-2 rounded-lg text-xs text-[#9CA3AF] hover:text-[#F2F4F7]"
                             >
                               Clear
@@ -2159,7 +2284,7 @@ export function AdminDashboard({
                             disabled={avatarSaving || avatarUploading}
                             className="ml-auto px-5 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] disabled:opacity-50"
                           >
-                            {avatarSaving ? 'Publishing...' : 'Publish Pic'}
+                            {avatarSaving ? 'Publishing...' : avatarMode === 'html' ? 'Publish Animated Pic' : 'Publish Pic'}
                           </button>
                         </div>
                       </div>
@@ -2186,16 +2311,21 @@ export function AdminDashboard({
                             key={avatar.id}
                             className="relative rounded-2xl bg-[#12151C] border border-white/8 p-4 flex items-center gap-4"
                           >
-                            <div className="w-16 h-16 rounded-xl bg-[#0B0D11] overflow-hidden shrink-0 ring-1 ring-white/10">
-                              <img
-                                src={avatar.imageUrl}
-                                alt={avatar.label}
-                                className="w-full h-full object-cover"
-                              />
-                            </div>
+                            <AvatarDisplay
+                              src={avatar.imageUrl}
+                              html={avatar.customHtml}
+                              name={avatar.label}
+                              className="w-16 h-16 ring-1 ring-white/10"
+                              roundedClass="rounded-xl"
+                            />
                             <div className="min-w-0 flex-1">
-                              <h3 className="font-display text-sm font-semibold text-[#F2F4F7] truncate">
-                                {avatar.label}
+                              <h3 className="font-display text-sm font-semibold text-[#F2F4F7] flex items-center gap-1.5 min-w-0">
+                                <span className="truncate">{avatar.label}</span>
+                                {avatar.customHtml && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#CFA35B]/15 text-[#CFA35B] text-[9px] font-semibold uppercase shrink-0">
+                                    HTML FX
+                                  </span>
+                                )}
                               </h3>
                               <div className="text-[11px] text-[#CFA35B] mt-0.5 tabular-nums">
                                 Reach: {summarizeAvatarReach(avatar, data.users.length)}
@@ -2264,27 +2394,24 @@ export function AdminDashboard({
                                   ) : (
                                     data.users.map((user) => {
                                       const allowed = isUserAllowedOnAvatar(avatar, user.id);
-                                      const isCurrent = user.avatarUrl === avatar.imageUrl;
+                                      const isCurrent =
+                                        user.avatarUrl === avatar.imageUrl &&
+                                        (user.avatarHtml || '') === (avatar.customHtml || '');
                                       return (
                                         <div
                                           key={user.id}
                                           className="px-4 py-2.5 flex items-center justify-between gap-2"
                                         >
                                           <div className="flex items-center gap-2 min-w-0">
-                                            <div
-                                              className="w-6 h-6 rounded-md text-[10px] font-semibold text-[#0B0D11] flex items-center justify-center shrink-0 overflow-hidden"
-                                              style={{ backgroundColor: user.avatarColor }}
-                                            >
-                                              {user.avatarUrl ? (
-                                                <img
-                                                  src={user.avatarUrl}
-                                                  alt={user.name}
-                                                  className="w-full h-full object-cover"
-                                                />
-                                              ) : (
-                                                getInitials(user.name)
-                                              )}
-                                            </div>
+                                            <AvatarDisplay
+                                              src={user.avatarUrl}
+                                              html={user.avatarHtml}
+                                              name={user.name}
+                                              color={user.avatarColor}
+                                              className="w-6 h-6"
+                                              textClassName="text-[10px]"
+                                              roundedClass="rounded-md"
+                                            />
                                             <div className="min-w-0">
                                               <div className="text-xs font-medium text-[#F2F4F7] flex items-center gap-1">
                                                 <span className="truncate">{user.name}</span>
@@ -2468,23 +2595,51 @@ export function AdminDashboard({
                   </section>
 
                   <section className="rounded-xl bg-[#12151C] border border-white/8 overflow-hidden">
-                    <div className="px-5 py-4 border-b border-white/8">
-                      <h2 className="text-sm font-semibold text-[#F2F4F7]">Security &amp; Activity Log</h2>
-                      <p className="text-[11px] text-[#9CA3AF]">Latest sign-ins, edits, and access changes</p>
+                    <div className="px-5 py-4 border-b border-white/8 flex items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-sm font-semibold text-[#F2F4F7]">Security &amp; Activity Log</h2>
+                        <p className="text-[11px] text-[#9CA3AF]">Latest sign-ins, edits, and access changes</p>
+                      </div>
+                      {data.activityLogs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteLogId('ALL')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-red-300 hover:bg-red-500/10 whitespace-nowrap shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Clear All
+                        </button>
+                      )}
                     </div>
                     <div className="divide-y divide-white/6 max-h-[460px] overflow-y-auto">
-                      {data.activityLogs.map((log) => (
-                        <div key={log.id} className="px-5 py-3 flex items-start justify-between gap-3 text-xs">
-                          <div className="min-w-0">
-                            <span className="font-medium text-[#E5E7EB]">{log.actor}</span>
-                            <span className="text-[#6B7280] mx-1.5">·</span>
-                            <span className="text-[#9CA3AF]">{log.message}</span>
-                          </div>
-                          <span className="text-[11px] text-[#6B7280] tabular-nums whitespace-nowrap shrink-0">
-                            {formatRelativeDate(log.createdAt)}
-                          </span>
+                      {data.activityLogs.length === 0 ? (
+                        <div className="p-6 text-center text-xs text-[#6B7280]">
+                          No activity logs yet.
                         </div>
-                      ))}
+                      ) : (
+                        data.activityLogs.map((log) => (
+                          <div key={log.id} className="px-5 py-3 flex items-start justify-between gap-3 text-xs">
+                            <div className="min-w-0 flex-1 break-words">
+                              <span className="font-medium text-[#E5E7EB]">{log.actor}</span>
+                              <span className="text-[#6B7280] mx-1.5">·</span>
+                              <span className="text-[#9CA3AF]">{log.message}</span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-[11px] text-[#6B7280] tabular-nums whitespace-nowrap">
+                                {formatRelativeDate(log.createdAt)}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label="Delete log entry"
+                                onClick={() => setConfirmDeleteLogId(log.id)}
+                                className="p-1 rounded-md text-[#6B7280] hover:text-red-300 hover:bg-red-500/10 transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))
+                      )}
                     </div>
                   </section>
                 </div>
@@ -2862,14 +3017,17 @@ export function AdminDashboard({
                 </div>
               </div>
 
-              {(uAvatarUrl || (data?.avatars && data.avatars.length > 0)) && (
+              {(uAvatarUrl || uAvatarHtml || (data?.avatars && data.avatars.length > 0)) && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <label className="text-xs font-medium text-[#CBD2DC]">Profile Picture</label>
-                    {uAvatarUrl && (
+                    {(uAvatarUrl || uAvatarHtml) && (
                       <button
                         type="button"
-                        onClick={() => setUAvatarUrl('')}
+                        onClick={() => {
+                          setUAvatarUrl('');
+                          setUAvatarHtml('');
+                        }}
                         className="text-[11px] text-red-300 hover:underline"
                       >
                         Remove pic
@@ -2879,23 +3037,30 @@ export function AdminDashboard({
                   {data?.avatars && data.avatars.length > 0 && (
                     <div className="flex flex-wrap gap-2">
                       {data.avatars.map((av) => {
-                        const selected = uAvatarUrl === av.imageUrl;
+                        const selected =
+                          uAvatarUrl === av.imageUrl &&
+                          (uAvatarHtml || '') === (av.customHtml || '');
                         return (
                           <button
                             key={av.id}
                             type="button"
                             title={av.label}
-                            onClick={() => setUAvatarUrl(av.imageUrl)}
-                            className={`w-9 h-9 rounded-lg overflow-hidden border transition-all ${
+                            onClick={() => {
+                              setUAvatarUrl(av.imageUrl);
+                              setUAvatarHtml(av.customHtml || '');
+                            }}
+                            className={`w-9 h-9 rounded-lg overflow-hidden border transition-all flex items-center justify-center bg-[#0B0D11] ${
                               selected
                                 ? 'border-[#CFA35B] ring-2 ring-[#CFA35B]/60'
                                 : 'border-white/10 hover:border-white/30'
                             }`}
                           >
-                            <img
+                            <AvatarDisplay
                               src={av.imageUrl}
-                              alt={av.label}
-                              className="w-full h-full object-cover"
+                              html={av.customHtml}
+                              name={av.label}
+                              className="w-full h-full"
+                              roundedClass="rounded-lg"
                             />
                           </button>
                         );
@@ -3023,6 +3188,95 @@ export function AdminDashboard({
           }}
           onSaved={loadDashboard}
         />
+      )}
+
+      {/* Confirm Delete File Modal */}
+      {confirmDeleteFile && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          role="alertdialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deletingFile) setConfirmDeleteFile(null);
+          }}
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-[#161B25] border border-white/15 p-5 shadow-2xl space-y-4">
+            <div className="space-y-1.5">
+              <h3 className="font-display text-base font-semibold text-[#F2F4F7]">
+                Delete {confirmDeleteFile.fileType === 'movie' ? 'Movie' : confirmDeleteFile.fileType === 'series' ? 'Series' : 'APK'}?
+              </h3>
+              <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                Are you sure you want to permanently delete{' '}
+                <strong className="text-[#F2F4F7]">“{confirmDeleteFile.name}”</strong>? This removes it for all users and cannot be undone.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingFile}
+                onClick={() => setConfirmDeleteFile(null)}
+                className="px-4 py-2 rounded-lg bg-[#0B0D11] border border-white/12 text-xs font-medium text-[#E5E7EB] hover:border-white/25 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingFile}
+                onClick={() => void handleDeleteFile(confirmDeleteFile)}
+                className="px-4 py-2 rounded-lg bg-red-500/90 hover:bg-red-500 text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {deletingFile ? 'Deleting...' : 'Delete File'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Delete Activity Log Modal */}
+      {confirmDeleteLogId && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          role="alertdialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deletingLog) setConfirmDeleteLogId(null);
+          }}
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-[#161B25] border border-white/15 p-5 shadow-2xl space-y-4">
+            <div className="space-y-1.5">
+              <h3 className="font-display text-base font-semibold text-[#F2F4F7]">
+                {confirmDeleteLogId === 'ALL' ? 'Clear All Activity Logs?' : 'Delete Log Entry?'}
+              </h3>
+              <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                {confirmDeleteLogId === 'ALL'
+                  ? 'This will permanently remove every entry from the Security & Activity Log.'
+                  : 'Are you sure you want to delete this Security & Activity Log entry?'}
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingLog}
+                onClick={() => setConfirmDeleteLogId(null)}
+                className="px-4 py-2 rounded-lg bg-[#0B0D11] border border-white/12 text-xs font-medium text-[#E5E7EB] hover:border-white/25 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingLog}
+                onClick={() => void handleConfirmDeleteLog()}
+                className="px-4 py-2 rounded-lg bg-red-500/90 hover:bg-red-500 text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {deletingLog
+                  ? 'Deleting...'
+                  : confirmDeleteLogId === 'ALL'
+                    ? 'Clear All'
+                    : 'Delete Entry'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {profileOpen && (

@@ -8,6 +8,7 @@ import {
   KeyRound,
   LogOut,
   Menu,
+  Play,
   Search,
   Settings,
   ShieldCheck,
@@ -16,7 +17,7 @@ import {
   Tv,
   X,
 } from 'lucide-react';
-import { api, formatFileSize, formatRelativeDate, formatRemainingTime, getInitials } from '../lib/api';
+import { api, formatFileSize, formatRelativeDate, formatRemainingTime } from '../lib/api';
 import {
   collectDeviceContext,
   sendCloseBeacon,
@@ -26,6 +27,7 @@ import {
 import type { ClientDeviceContext } from '../lib/telemetry';
 import type { MediaDownloadLink, PublicVaultConfig, SessionInfo, VaultFile } from '../types';
 import { AppIcon } from './AppIcon';
+import { AvatarDisplay } from './AvatarDisplay';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
 import { VerifiedBadge } from './VerifiedBadge';
 
@@ -43,6 +45,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
   const [selectedMedia, setSelectedMedia] = useState<VaultFile | null>(null);
+  const [showTrailer, setShowTrailer] = useState(false);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -342,20 +345,15 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
             onClick={() => openProfile('profile')}
             className="flex items-center gap-3 min-w-0 py-1.5 pr-3 pl-1.5 rounded-xl hover:bg-white/5 transition-colors text-left"
           >
-            <div
-              className="w-9 h-9 rounded-lg flex items-center justify-center text-xs font-semibold text-[#0B0D11] shrink-0 overflow-hidden"
-              style={{ backgroundColor: session.avatarColor || '#CFA35B' }}
-            >
-              {session.avatarUrl ? (
-                <img
-                  src={session.avatarUrl}
-                  alt={session.name}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                getInitials(session.name)
-              )}
-            </div>
+            <AvatarDisplay
+              src={session.avatarUrl}
+              html={session.avatarHtml}
+              name={session.name}
+              color={session.avatarColor || '#CFA35B'}
+              className="w-9 h-9"
+              textClassName="text-xs"
+              roundedClass="rounded-lg"
+            />
             <div className="min-w-0">
               <div className="text-sm font-semibold text-[#F2F4F7] flex items-center gap-1.5 max-w-[190px] sm:max-w-[270px]">
                 <span className="truncate">{session.name}</span>
@@ -754,7 +752,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
                     {mediaFiles.map((item) => {
                       const isSeries = item.fileType === 'series';
                       const linkCount =
@@ -765,6 +763,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                           type="button"
                           onClick={() => {
                             setSelectedMedia(item);
+                            setShowTrailer(false);
                             if (isVipUser) {
                               void sendTelemetryEvent({
                                 type: 'click',
@@ -773,53 +772,70 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                               });
                             }
                           }}
-                          className="group text-left rounded-2xl bg-[#12151C] border border-white/8 hover:border-[#CFA35B]/50 overflow-hidden transition-colors flex flex-col"
+                          className="group text-left rounded-xl bg-[#12151C] border border-white/8 hover:border-[#CFA35B]/50 p-3 transition-colors flex gap-3 items-stretch min-w-0"
                         >
-                          <div className="relative aspect-[2/3] w-full bg-[#181C26] overflow-hidden">
+                          <div className="relative w-16 h-24 sm:w-[72px] sm:h-[108px] rounded-lg bg-[#181C26] overflow-hidden shrink-0 border border-white/8">
                             {item.iconUrl ? (
                               <img
                                 src={item.iconUrl}
                                 alt={item.name}
                                 referrerPolicy="no-referrer"
-                                className="w-full h-full object-cover group-hover:scale-103 transition-transform duration-300"
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                               />
                             ) : (
                               <div className="w-full h-full flex items-center justify-center text-[#4B5563]">
-                                {isSeries ? <Tv className="w-8 h-8" /> : <Film className="w-8 h-8" />}
+                                {isSeries ? <Tv className="w-6 h-6" /> : <Film className="w-6 h-6" />}
                               </div>
-                            )}
-                            <span
-                              className={`absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md text-[10px] font-semibold uppercase backdrop-blur-sm ${
-                                isSeries
-                                  ? 'bg-sky-500/80 text-white'
-                                  : 'bg-black/75 text-[#CFA35B]'
-                              }`}
-                            >
-                              {isSeries ? 'Series' : 'Movie'}
-                            </span>
-                            {typeof item.rating === 'number' && item.rating > 0 && (
-                              <span className="absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/75 text-[10px] font-semibold text-[#CFA35B] tabular-nums">
-                                <Star className="w-2.5 h-2.5 fill-current" />
-                                {item.rating}
-                              </span>
                             )}
                           </div>
 
-                          <div className="p-3.5 space-y-1.5 flex-1 flex flex-col justify-between">
-                            <div>
+                          <div className="min-w-0 flex-1 flex flex-col justify-between py-0.5">
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex items-center justify-between gap-2">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide shrink-0 ${
+                                    isSeries
+                                      ? 'bg-sky-500/20 text-sky-300'
+                                      : 'bg-[#CFA35B]/15 text-[#CFA35B]'
+                                  }`}
+                                >
+                                  {isSeries ? 'Series' : 'Movie'}
+                                </span>
+                                {typeof item.rating === 'number' && item.rating > 0 && (
+                                  <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[#CFA35B] tabular-nums shrink-0">
+                                    <Star className="w-3 h-3 fill-current" />
+                                    {item.rating}
+                                  </span>
+                                )}
+                              </div>
                               <h3 className="font-display text-sm font-semibold text-[#F2F4F7] line-clamp-1">
                                 {item.name}
                               </h3>
-                              <div className="text-[11px] text-[#9CA3AF] truncate mt-0.5 tabular-nums">
-                                {item.releaseYear ? `${item.releaseYear} · ` : ''}
-                                {item.category}
+                              <div className="text-[11px] text-[#9CA3AF] truncate tabular-nums">
+                                {[item.releaseYear, item.runtime, item.category]
+                                  .filter(Boolean)
+                                  .join(' · ')}
                               </div>
+                              {item.description && (
+                                <p className="text-[11px] text-[#7D8596] line-clamp-1">
+                                  {item.description}
+                                </p>
+                              )}
                             </div>
-                            <div className="pt-2 border-t border-white/6 flex items-center justify-between text-[11px]">
-                              <span className="text-[#CFA35B] font-medium tabular-nums">
+
+                            <div className="pt-1.5 mt-1.5 border-t border-white/6 flex items-center justify-between text-[11px] tabular-nums">
+                              <span className="text-[#CFA35B] font-medium">
                                 {linkCount} {isSeries ? 'ep/pack' : linkCount === 1 ? 'link' : 'links'}
                               </span>
-                              <span className="text-[#6B7280] tabular-nums">{item.downloadCount} dl</span>
+                              <span className="text-[#6B7280] flex items-center gap-2">
+                                {(item.trailerKey || item.trailerUrl) && (
+                                  <span className="text-sky-300/90 inline-flex items-center gap-0.5">
+                                    <Play className="w-2.5 h-2.5 fill-current" />
+                                    Trailer
+                                  </span>
+                                )}
+                                <span>{item.downloadCount} dl</span>
+                              </span>
                             </div>
                           </div>
                         </button>
@@ -840,10 +856,13 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
           role="dialog"
           aria-modal="true"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setSelectedMedia(null);
+            if (e.target === e.currentTarget) {
+              setSelectedMedia(null);
+              setShowTrailer(false);
+            }
           }}
         >
-          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-[#12151C] border border-white/12 shadow-2xl">
+          <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl bg-[#12151C] border border-white/12 shadow-2xl">
             <div className="sticky top-0 z-10 bg-[#12151C]/95 backdrop-blur-md px-5 py-4 border-b border-white/8 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 min-w-0">
                 <span
@@ -861,7 +880,10 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedMedia(null)}
+                onClick={() => {
+                  setSelectedMedia(null);
+                  setShowTrailer(false);
+                }}
                 aria-label="Close"
                 className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6"
               >
@@ -871,7 +893,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
 
             <div className="p-5 space-y-5">
               <div className="flex gap-4">
-                <div className="w-24 h-36 rounded-xl overflow-hidden border border-white/10 bg-[#0B0D11] shrink-0 flex items-center justify-center">
+                <div className="w-24 h-36 sm:w-28 sm:h-40 rounded-xl overflow-hidden border border-white/10 bg-[#0B0D11] shrink-0 flex items-center justify-center">
                   {selectedMedia.iconUrl ? (
                     <img
                       src={selectedMedia.iconUrl}
@@ -885,27 +907,120 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                     <Film className="w-8 h-8 text-[#6B7280]" />
                   )}
                 </div>
-                <div className="min-w-0 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-[#9CA3AF] tabular-nums">
-                    {selectedMedia.releaseYear && <span>{selectedMedia.releaseYear}</span>}
-                    {typeof selectedMedia.rating === 'number' && selectedMedia.rating > 0 && (
-                      <span className="inline-flex items-center gap-1 text-[#CFA35B] font-semibold">
-                        <Star className="w-3 h-3 fill-current" />
-                        {selectedMedia.rating}
+                <div className="min-w-0 flex-1 space-y-2">
+                  {selectedMedia.tagline && (
+                    <p className="text-[11px] italic text-[#CFA35B]/90 leading-snug">
+                      “{selectedMedia.tagline}”
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                    {selectedMedia.releaseYear && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/6 text-[#E5E7EB]">
+                        {selectedMedia.releaseYear}
                       </span>
                     )}
-                    <span>{selectedMedia.category}</span>
+                    {typeof selectedMedia.rating === 'number' && selectedMedia.rating > 0 && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#CFA35B]/15 text-[#CFA35B] font-semibold">
+                        <Star className="w-3 h-3 fill-current" />
+                        {selectedMedia.rating}/10
+                      </span>
+                    )}
+                    {selectedMedia.runtime && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/6 text-[#CBD2DC]">
+                        {selectedMedia.runtime}
+                      </span>
+                    )}
+                    {selectedMedia.language && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/6 text-[#CBD2DC]">
+                        {selectedMedia.language}
+                      </span>
+                    )}
+                    {selectedMedia.mediaStatus && (
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300">
+                        {selectedMedia.mediaStatus}
+                      </span>
+                    )}
                   </div>
+
+                  {selectedMedia.category && (
+                    <div className="text-[11px] text-[#9CA3AF]">{selectedMedia.category}</div>
+                  )}
+
                   {selectedMedia.description && (
                     <p className="text-xs text-[#CBD2DC] leading-relaxed">
                       {selectedMedia.description}
                     </p>
                   )}
-                  <div className="text-[11px] text-[#6B7280] tabular-nums pt-1">
+
+                  {selectedMedia.cast && selectedMedia.cast.length > 0 && (
+                    <div className="text-[11px] text-[#9CA3AF] leading-relaxed">
+                      <span className="text-[#E5E7EB] font-medium">Cast:</span>{' '}
+                      {selectedMedia.cast.join(', ')}
+                    </div>
+                  )}
+
+                  <div className="text-[11px] text-[#6B7280] tabular-nums pt-0.5">
                     {selectedMedia.downloadCount} downloads · Updated {formatRelativeDate(selectedMedia.updatedAt)}
                   </div>
                 </div>
               </div>
+
+              {/* Trailer Section (lazy-loaded YouTube nocookie embed) */}
+              {(() => {
+                const ytKey = selectedMedia.trailerKey || '';
+                const hasValidKey = /^[A-Za-z0-9_-]{6,20}$/.test(ytKey);
+                if (!hasValidKey && !selectedMedia.trailerUrl) return null;
+                return (
+                  <div className="space-y-2.5 pt-3 border-t border-white/8">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-semibold text-[#F2F4F7]">Trailer</div>
+                      {hasValidKey ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = !showTrailer;
+                            setShowTrailer(next);
+                            if (next && isVipUser) {
+                              void sendTelemetryEvent({
+                                type: 'click',
+                                label: `Watched trailer: ${selectedMedia.name}`,
+                                targetId: selectedMedia.id,
+                              });
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1A202C] border border-white/12 hover:border-[#CFA35B]/50 text-xs font-medium text-[#F2F4F7] transition-colors"
+                        >
+                          <Play className="w-3 h-3 text-[#CFA35B] fill-current" />
+                          {showTrailer ? 'Hide Trailer' : 'Watch Trailer'}
+                        </button>
+                      ) : (
+                        <a
+                          href={selectedMedia.trailerUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1A202C] border border-white/12 hover:border-[#CFA35B]/50 text-xs font-medium text-[#F2F4F7] transition-colors"
+                        >
+                          <Play className="w-3 h-3 text-[#CFA35B] fill-current" />
+                          Open Trailer
+                          <ExternalLink className="w-3 h-3 text-[#9CA3AF]" />
+                        </a>
+                      )}
+                    </div>
+                    {hasValidKey && showTrailer && (
+                      <div className="relative w-full aspect-video rounded-xl overflow-hidden bg-black border border-white/10">
+                        <iframe
+                          title={`${selectedMedia.name} Trailer`}
+                          src={`https://www.youtube-nocookie.com/embed/${ytKey}?rel=0&modestbranding=1`}
+                          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                          allowFullScreen
+                          className="w-full h-full border-0"
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Download Links (grouped by season for series) */}
               <div className="space-y-3 pt-3 border-t border-white/8">

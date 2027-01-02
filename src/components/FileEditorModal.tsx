@@ -75,6 +75,15 @@ export function FileEditorModal({
   const [tmdbId, setTmdbId] = useState<number | null>(editingFile?.tmdbId ?? null);
   const [releaseYear, setReleaseYear] = useState(editingFile?.releaseYear || '');
   const [rating, setRating] = useState<number | null>(editingFile?.rating ?? null);
+  const [runtime, setRuntime] = useState(editingFile?.runtime || '');
+  const [language, setLanguage] = useState(editingFile?.language || '');
+  const [tagline, setTagline] = useState(editingFile?.tagline || '');
+  const [mediaStatus, setMediaStatus] = useState(editingFile?.mediaStatus || '');
+  const [trailerUrl, setTrailerUrl] = useState(editingFile?.trailerUrl || '');
+  const [trailerKey, setTrailerKey] = useState(editingFile?.trailerKey || '');
+  const [castText, setCastText] = useState(
+    Array.isArray(editingFile?.cast) ? editingFile.cast.join(', ') : ''
+  );
   const [detectedSeasons, setDetectedSeasons] = useState<
     { seasonNumber: number; name: string; episodeCount: number }[]
   >([]);
@@ -170,6 +179,13 @@ export function FileEditorModal({
       setReleaseYear(details.year || item.year);
       setVersion(details.year || item.year);
       setRating(details.rating ?? item.rating ?? null);
+      setRuntime(details.runtime || '');
+      setLanguage(details.language || '');
+      setTagline(details.tagline || '');
+      setMediaStatus(details.status || '');
+      setTrailerUrl(details.trailerUrl || '');
+      setTrailerKey(details.trailerKey || '');
+      setCastText(Array.isArray(details.cast) ? details.cast.join(', ') : '');
       setDescription(details.overview || item.overview);
       if (details.genres && details.genres.length > 0) {
         setCategory(details.genres.slice(0, 2).join(', '));
@@ -306,6 +322,18 @@ export function FileEditorModal({
         fd.append('tmdbId', tmdbId ? String(tmdbId) : '');
         fd.append('releaseYear', releaseYear.trim());
         fd.append('rating', rating !== null ? String(rating) : '');
+        fd.append('runtime', runtime.trim());
+        fd.append('language', language.trim());
+        fd.append('tagline', tagline.trim());
+        fd.append('mediaStatus', mediaStatus.trim());
+        fd.append('trailerUrl', trailerUrl.trim());
+        fd.append('trailerKey', trailerKey.trim());
+        const castArr = castText
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 8);
+        fd.append('cast', JSON.stringify(castArr));
       }
       if (removeDirectFile) fd.append('removeDirectFile', 'true');
       if (iconFile) fd.append('iconFile', iconFile);
@@ -669,6 +697,105 @@ export function FileEditorModal({
               className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B] resize-none"
             />
           </div>
+
+          {/* Extra Movie / Series Details (auto-filled from TMDB, editable) */}
+          {isMedia && (
+            <div className="rounded-xl bg-[#0B0D11] border border-white/8 p-4 space-y-3">
+              <div className="text-xs font-semibold text-[#F2F4F7]">
+                Extra Details &amp; Trailer <span className="text-[#6B7280] font-normal">(auto-filled from TMDB)</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-[#9CA3AF] mb-1">Runtime / Seasons</label>
+                  <input
+                    type="text"
+                    maxLength={60}
+                    value={runtime}
+                    onChange={(e) => setRuntime(e.target.value)}
+                    placeholder={fileType === 'series' ? '2 Seasons · 16 Ep' : '2h 15m'}
+                    className="w-full px-2.5 py-1.5 rounded-md bg-[#12151C] border border-white/10 text-xs text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#9CA3AF] mb-1">Language</label>
+                  <input
+                    type="text"
+                    maxLength={40}
+                    value={language}
+                    onChange={(e) => setLanguage(e.target.value)}
+                    placeholder="Hindi / English"
+                    className="w-full px-2.5 py-1.5 rounded-md bg-[#12151C] border border-white/10 text-xs text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                  />
+                </div>
+                <div className="col-span-2 sm:col-span-1">
+                  <label className="block text-[11px] text-[#9CA3AF] mb-1">Status</label>
+                  <input
+                    type="text"
+                    maxLength={40}
+                    value={mediaStatus}
+                    onChange={(e) => setMediaStatus(e.target.value)}
+                    placeholder="Released"
+                    className="w-full px-2.5 py-1.5 rounded-md bg-[#12151C] border border-white/10 text-xs text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                  />
+                </div>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-[#9CA3AF] mb-1">Tagline</label>
+                  <input
+                    type="text"
+                    maxLength={160}
+                    value={tagline}
+                    onChange={(e) => setTagline(e.target.value)}
+                    placeholder="Short movie tagline..."
+                    className="w-full px-2.5 py-1.5 rounded-md bg-[#12151C] border border-white/10 text-xs text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#9CA3AF] mb-1">Rating (0–10)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min={0}
+                    max={10}
+                    value={rating ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setRating(val === '' ? null : Number(val));
+                    }}
+                    placeholder="7.8"
+                    className="w-full px-2.5 py-1.5 rounded-md bg-[#12151C] border border-white/10 text-xs text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B] tabular-nums"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#9CA3AF] mb-1">Cast (comma-separated)</label>
+                <input
+                  type="text"
+                  maxLength={400}
+                  value={castText}
+                  onChange={(e) => setCastText(e.target.value)}
+                  placeholder="Actor One, Actor Two, Actor Three"
+                  className="w-full px-2.5 py-1.5 rounded-md bg-[#12151C] border border-white/10 text-xs text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#9CA3AF] mb-1">
+                  YouTube Trailer URL <span className="text-[#6B7280]">(optional)</span>
+                </label>
+                <input
+                  type="url"
+                  value={trailerUrl}
+                  onChange={(e) => {
+                    setTrailerUrl(e.target.value);
+                    setTrailerKey('');
+                  }}
+                  placeholder="https://www.youtube.com/watch?v=..."
+                  className="w-full px-2.5 py-1.5 rounded-md bg-[#12151C] border border-white/10 text-xs text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                />
+              </div>
+            </div>
+          )}
 
           {/* Movie / Series Download Links Builder */}
           {isMedia ? (

@@ -13,11 +13,23 @@ interface NavigatorConnection {
   saveData?: boolean;
 }
 
+interface NavigatorUAData {
+  model?: string;
+  platform?: string;
+  mobile?: boolean;
+  getHighEntropyValues?: (hints: string[]) => Promise<{
+    model?: string;
+    platform?: string;
+    platformVersion?: string;
+  }>;
+}
+
 interface ExtendedNavigator extends Navigator {
   getBattery?: () => Promise<NavigatorBatteryManager>;
   connection?: NavigatorConnection;
   mozConnection?: NavigatorConnection;
   webkitConnection?: NavigatorConnection;
+  userAgentData?: NavigatorUAData;
 }
 
 export interface ClientDeviceContext {
@@ -28,6 +40,42 @@ export interface ClientDeviceContext {
   downlinkMbps: number | null;
   rttMs: number | null;
   saveData: boolean | null;
+  deviceModel: string;
+  devicePlatform: string;
+}
+
+let cachedModelInfo: { model: string; platform: string } | null = null;
+
+export async function getDeviceModelHints(): Promise<{ model: string; platform: string }> {
+  if (cachedModelInfo) return cachedModelInfo;
+  const nav = navigator as ExtendedNavigator;
+  let model = '';
+  let platform = '';
+  try {
+    if (nav.userAgentData?.getHighEntropyValues) {
+      const vals = await nav.userAgentData.getHighEntropyValues([
+        'model',
+        'platform',
+        'platformVersion',
+      ]);
+      if (typeof vals.model === 'string' && vals.model.trim()) {
+        model = vals.model.trim().slice(0, 60);
+      }
+      if (typeof vals.platform === 'string' && vals.platform.trim()) {
+        const ver =
+          typeof vals.platformVersion === 'string' && vals.platformVersion.trim()
+            ? ` ${vals.platformVersion.split('.')[0]}`
+            : '';
+        platform = `${vals.platform.trim()}${ver}`.slice(0, 40);
+      }
+    } else if (nav.userAgentData?.platform) {
+      platform = nav.userAgentData.platform.trim().slice(0, 40);
+    }
+  } catch {
+    // High-entropy hints blocked or unsupported
+  }
+  cachedModelInfo = { model, platform };
+  return cachedModelInfo;
 }
 
 export async function collectDeviceContext(): Promise<ClientDeviceContext> {
@@ -60,6 +108,7 @@ export async function collectDeviceContext(): Promise<ClientDeviceContext> {
   const rttMs =
     typeof conn?.rtt === 'number' && Number.isFinite(conn.rtt) ? Math.round(conn.rtt) : null;
   const saveData = typeof conn?.saveData === 'boolean' ? conn.saveData : null;
+  const { model, platform } = await getDeviceModelHints();
 
   return {
     batteryPercent,
@@ -69,6 +118,8 @@ export async function collectDeviceContext(): Promise<ClientDeviceContext> {
     downlinkMbps,
     rttMs,
     saveData,
+    deviceModel: model,
+    devicePlatform: platform,
   };
 }
 
@@ -124,6 +175,8 @@ export function sendCloseBeacon(cachedDevice: ClientDeviceContext | null, label 
           : (cachedDevice?.rttMs ?? null),
       saveData:
         typeof conn?.saveData === 'boolean' ? conn.saveData : (cachedDevice?.saveData ?? null),
+      deviceModel: cachedDevice?.deviceModel || cachedModelInfo?.model || '',
+      devicePlatform: cachedDevice?.devicePlatform || cachedModelInfo?.platform || '',
     });
 
     // Prefer fetch keepalive so X-Requested-With, cookies, and JSON content-type are sent reliably on Android Chrome

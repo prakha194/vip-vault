@@ -11,7 +11,17 @@ import type {
   VaultSettings,
 } from '../types';
 
+import { getDeviceModelHints } from './telemetry';
+
 const CSRF_HEADER = { 'X-Requested-With': 'KeystoneVault' };
+
+async function getLoginDeviceHints() {
+  try {
+    return await getDeviceModelHints();
+  } catch {
+    return { model: '', platform: '' };
+  }
+}
 
 async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
@@ -50,10 +60,15 @@ export const api = {
     });
   },
 
-  passcodeLogin(passcode: string): Promise<{ ok: boolean; role: 'admin' | 'user'; name?: string }> {
+  async passcodeLogin(passcode: string): Promise<{ ok: boolean; role: 'admin' | 'user'; name?: string }> {
+    const hints = await getLoginDeviceHints();
     return requestJson('/api/auth/passcode-login', {
       method: 'POST',
-      body: JSON.stringify({ passcode }),
+      body: JSON.stringify({
+        passcode,
+        deviceModel: hints.model,
+        devicePlatform: hints.platform,
+      }),
     });
   },
 
@@ -91,6 +106,7 @@ export const api = {
     greetingNote?: string;
     avatarColor?: string;
     avatarUrl?: string;
+    avatarHtml?: string;
   }): Promise<{ ok: boolean }> {
     return requestJson('/api/profile', {
       method: 'PUT',
@@ -133,6 +149,18 @@ export const api = {
     });
   },
 
+  deleteActivityLog(id: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/admin/activity/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  clearActivityLogs(): Promise<{ ok: boolean }> {
+    return requestJson('/api/admin/activity', {
+      method: 'DELETE',
+    });
+  },
+
   updateSettings(
     settings: VaultSettings & { tmdbApiKey?: string; clearTmdbKey?: boolean }
   ): Promise<{ ok: boolean; settings: VaultSettings }> {
@@ -161,6 +189,7 @@ export const api = {
     passcode: string;
     avatarColor?: string;
     avatarUrl?: string;
+    avatarHtml?: string;
   }): Promise<{ ok: boolean }> {
     return requestJson('/api/admin/users', {
       method: 'POST',
@@ -179,6 +208,7 @@ export const api = {
       passcode: string;
       avatarColor: string;
       avatarUrl: string;
+      avatarHtml: string;
       status: 'active' | 'suspended';
     }>
   ): Promise<{ ok: boolean }> {
@@ -254,7 +284,11 @@ export const api = {
   },
 
   // Profile picture / avatar library endpoints
-  createAvatar(payload: { label: string; imageUrl: string }): Promise<{ ok: boolean; avatar: AvatarItem }> {
+  createAvatar(payload: {
+    label: string;
+    imageUrl: string;
+    customHtml?: string;
+  }): Promise<{ ok: boolean; avatar: AvatarItem }> {
     return requestJson('/api/admin/avatars', {
       method: 'POST',
       body: JSON.stringify(payload),

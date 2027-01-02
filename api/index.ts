@@ -161,6 +161,7 @@ interface UserRecord {
   greetingNote: string;
   avatarColor: string;
   avatarUrl?: string;
+  avatarHtml?: string;
   status: 'active' | 'suspended';
   passwordHash: string;
   passwordSalt: string;
@@ -177,6 +178,7 @@ interface UserRecord {
   lastBatteryCharging?: boolean | null;
   lastNetworkLabel?: string;
   lastCarrierLabel?: string;
+  lastDeviceLabel?: string;
   lastLocationLabel?: string;
   searchCount?: number;
   clickCount?: number;
@@ -197,6 +199,13 @@ interface FileRecord {
   tmdbId?: number | null;
   releaseYear?: string;
   rating?: number | null;
+  runtime?: string;
+  language?: string;
+  tagline?: string;
+  mediaStatus?: string;
+  trailerUrl?: string;
+  trailerKey?: string;
+  cast?: string[];
   directFileName: string;
   directFileSize: number;
   storedFileName: string;
@@ -212,6 +221,7 @@ interface AvatarRecord {
   id: string;
   label: string;
   imageUrl: string;
+  customHtml?: string;
   accessMode: 'all_except' | 'only_selected';
   hiddenFromUserIds: string[];
   allowedUserIds: string[];
@@ -245,6 +255,7 @@ interface TelemetryRecord {
   downlinkMbps: number | null;
   rttMs: number | null;
   carrierLabel?: string;
+  deviceModel?: string;
   locationLabel: string;
   userAgentLabel: string;
   createdAt: string;
@@ -624,6 +635,40 @@ async function addActivity(
   if (localStore!.activityLogs.length > 200) {
     localStore!.activityLogs = localStore!.activityLogs.slice(0, 200);
   }
+  saveLocalStore(localStore!);
+}
+
+async function removeActivityLog(id: string): Promise<boolean> {
+  if (firestoreDb) {
+    const ref = firestoreDb.collection(COL_ACTIVITY).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return false;
+    await ref.delete();
+    return true;
+  }
+  const before = localStore!.activityLogs.length;
+  localStore!.activityLogs = localStore!.activityLogs.filter((l) => l.id !== id);
+  if (localStore!.activityLogs.length === before) return false;
+  saveLocalStore(localStore!);
+  return true;
+}
+
+async function clearActivityLogs(): Promise<void> {
+  if (firestoreDb) {
+    const colRef = firestoreDb.collection(COL_ACTIVITY);
+    while (true) {
+      const snap = await colRef.limit(400).get();
+      if (snap.empty) break;
+      const batch = firestoreDb.batch();
+      for (const doc of snap.docs) {
+        batch.delete(doc.ref);
+      }
+      await batch.commit();
+      if (snap.size < 400) break;
+    }
+    return;
+  }
+  localStore!.activityLogs = [];
   saveLocalStore(localStore!);
 }
 
@@ -1019,6 +1064,60 @@ function parseUserAgentLabel(ua: string | undefined): string {
   return `${browser} · ${os} (${formFactor})`;
 }
 
+function sanitizeAvatarHtml(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return trimmed
+    .slice(0, 15_000)
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<script[^>]*\/?>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+}
+
+function extractYoutubeKey(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.replace(/^www\./i, '').toLowerCase();
+    if (host === 'youtu.be') {
+      return parsed.pathname.slice(1).split('/')[0] || '';
+    }
+    if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'youtube-nocookie.com') {
+      const v = parsed.searchParams.get('v');
+      if (v) return v;
+      const match = parsed.pathname.match(/\/(?:embed|shorts|live)\/([A-Za-z0-9_-]{6,})/);
+      if (match) return match[1];
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return '';
+}
+
+function formatDeviceLabel(
+  ua: string | undefined,
+  deviceModel?: string,
+  devicePlatform?: string
+): string {
+  const base = parseUserAgentLabel(ua);
+  const cleanModel = (deviceModel || '').trim().slice(0, 60);
+  const cleanPlat = (devicePlatform || '').trim().slice(0, 40);
+  if (cleanModel) {
+    // Avoid duplicating if base already contains model
+    if (base.toLowerCase().includes(cleanModel.toLowerCase())) return base;
+    return `${cleanModel} · ${cleanPlat ? `${cleanPlat} · ` : ''}${base.split(' · ')[0] || 'Browser'}`;
+  }
+  // Fallback: extract Android/iOS model token from UA string if unfrozen
+  if (ua) {
+    const androidModel = ua.match(/Android\s+[^;)]+;\s*([^;)]+?)\s*(?:Build\/|\))/i);
+    if (androidModel && androidModel[1] && androidModel[1].trim() !== 'K' && androidModel[1].trim().length >= 2) {
+      return `${androidModel[1].trim().slice(0, 40)} · ${base}`;
+    }
+  }
+  return base;
+}
+
 function parseCookies(req: Request): Record<string, string> {
   const header = req.headers.cookie;
   const out: Record<string, string> = {};
@@ -1129,7 +1228,9 @@ async function createSession(
   res: Response,
   role: 'admin' | 'user',
   userId: string,
-  days: number
+  days: number,
+  deviceModel?: string,
+  devicePlatform?: string
 ): Promise<SessionRecord> {
   const token = crypto.randomBytes(32).toString('base64url');
   const now = new Date();
@@ -1142,7 +1243,7 @@ async function createSession(
     createdAt: now.toISOString(),
     expiresAt: expires.toISOString(),
     lastSeenAt: now.toISOString(),
-    userAgentLabel: parseUserAgentLabel(req.headers['user-agent']),
+    userAgentLabel: formatDeviceLabel(req.headers['user-agent'], deviceModel, devicePlatform),
   };
   await saveSession(record);
   setSessionCookie(req, res, token, days);
@@ -1208,6 +1309,7 @@ function serializeAvatar(avatar: AvatarRecord) {
     id: avatar.id,
     label: avatar.label,
     imageUrl: avatar.imageUrl,
+    customHtml: avatar.customHtml || '',
     accessMode: avatar.accessMode,
     hiddenFromUserIds: avatar.hiddenFromUserIds,
     allowedUserIds: avatar.allowedUserIds,
@@ -1287,6 +1389,13 @@ function serializeFile(file: FileRecord) {
     tmdbId: typeof file.tmdbId === 'number' ? file.tmdbId : null,
     releaseYear: file.releaseYear || '',
     rating: typeof file.rating === 'number' ? file.rating : null,
+    runtime: file.runtime || '',
+    language: file.language || '',
+    tagline: file.tagline || '',
+    mediaStatus: file.mediaStatus || '',
+    trailerUrl: file.trailerUrl || '',
+    trailerKey: file.trailerKey || '',
+    cast: Array.isArray(file.cast) ? file.cast : [],
     directFileName: file.directFileName,
     directFileSize: file.directFileSize,
     hasDirectFile: Boolean(file.storedFileName),
@@ -1324,6 +1433,7 @@ function serializeUserForAdmin(user: UserRecord, activeSessions: SessionRecord[]
     greetingNote: user.greetingNote,
     avatarColor: user.avatarColor,
     avatarUrl: user.avatarUrl || '',
+    avatarHtml: user.avatarHtml || '',
     status: user.status,
     createdAt: user.createdAt,
     passwordUpdatedAt: user.passwordUpdatedAt,
@@ -1339,6 +1449,7 @@ function serializeUserForAdmin(user: UserRecord, activeSessions: SessionRecord[]
     lastNetworkLabel: user.lastNetworkLabel || '',
     lastCarrierLabel: user.lastCarrierLabel || '',
     lastLocationLabel: user.lastLocationLabel || '',
+    lastDeviceLabel: user.lastDeviceLabel || '',
     searchCount: user.searchCount || 0,
     clickCount: user.clickCount || 0,
     recentSearches: Array.isArray(user.recentSearches) ? user.recentSearches.slice(0, 5) : [],
@@ -1679,6 +1790,7 @@ app.get(
           username: user.username,
           avatarColor: user.avatarColor,
           avatarUrl: user.avatarUrl || '',
+          avatarHtml: user.avatarHtml || '',
           greetingNote: user.greetingNote,
           sessionStartedAt: session.createdAt,
           sessionExpiresAt: session.expiresAt,
@@ -1779,6 +1891,8 @@ app.post(
     }
 
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    const deviceModel = typeof req.body?.deviceModel === 'string' ? req.body.deviceModel.trim().slice(0, 60) : '';
+    const devicePlatform = typeof req.body?.devicePlatform === 'string' ? req.body.devicePlatform.trim().slice(0, 40) : '';
     if (!passcode || passcode.length < 3 || passcode.length > 128) {
       res.status(400).json({ error: 'Please enter a valid access passcode.' });
       return;
@@ -1792,7 +1906,7 @@ app.post(
       verifyPassword(passcode, meta.admin.passwordHash, meta.admin.passwordSalt)
     ) {
       clearLoginFailures(ip);
-      await createSession(req, res, 'admin', meta.admin.uid, meta.settings.defaultSessionDays || 7);
+      await createSession(req, res, 'admin', meta.admin.uid, meta.settings.defaultSessionDays || 7, deviceModel, devicePlatform);
       await addActivity('auth', meta.admin.name, 'Admin signed in with master passcode.');
       res.json({ ok: true, role: 'admin' });
       return;
@@ -1814,14 +1928,15 @@ app.post(
     clearLoginFailures(ip);
     const nowIso = new Date().toISOString();
     matchedUser.lastLoginAt = nowIso;
+    matchedUser.lastDeviceLabel = formatDeviceLabel(req.headers['user-agent'], deviceModel, devicePlatform);
     if (!matchedUser.lastReminderAt) {
       matchedUser.lastReminderAt = nowIso;
     }
     const sessionDays = Math.max(1, meta.settings.defaultSessionDays || 7);
     await Promise.all([
       saveUser(matchedUser),
-      createSession(req, res, 'user', matchedUser.id, sessionDays),
-      addActivity('auth', matchedUser.name, `Signed in via passcode (${sessionDays}-day session).`),
+      createSession(req, res, 'user', matchedUser.id, sessionDays, deviceModel, devicePlatform),
+      addActivity('auth', matchedUser.name, `Signed in on ${matchedUser.lastDeviceLabel}.`),
     ]);
 
     res.json({ ok: true, role: 'user', name: matchedUser.name });
@@ -1915,6 +2030,13 @@ app.get(
               tmdbId: typeof file.tmdbId === 'number' ? file.tmdbId : null,
               releaseYear: file.releaseYear || '',
               rating: typeof file.rating === 'number' ? file.rating : null,
+              runtime: file.runtime || '',
+              language: file.language || '',
+              tagline: file.tagline || '',
+              mediaStatus: file.mediaStatus || '',
+              trailerUrl: file.trailerUrl || '',
+              trailerKey: file.trailerKey || '',
+              cast: Array.isArray(file.cast) ? file.cast : [],
               directFileName: file.directFileName,
               directFileSize: file.directFileSize,
               hasDirectFile: Boolean(file.storedFileName),
@@ -2005,12 +2127,20 @@ app.post(
       typeof body.rttMs === 'number' && Number.isFinite(body.rttMs)
         ? Math.round(Math.max(0, body.rttMs))
         : null;
+    const deviceModel =
+      typeof body.deviceModel === 'string' ? body.deviceModel.trim().slice(0, 60) : '';
+    const devicePlatform =
+      typeof body.devicePlatform === 'string' ? body.devicePlatform.trim().slice(0, 40) : '';
 
     const locationLabel = getVercelLocationLabel(req);
     // Keep page_close ultra-fast by reusing last known carrier; resolve fresh (cached 1h) on active events
     const carrierLabel =
       type === 'page_close' ? user.lastCarrierLabel || '' : await resolveCarrierFromReq(req);
-    const userAgentLabel = parseUserAgentLabel(req.headers['user-agent']);
+    const userAgentLabel = formatDeviceLabel(
+      req.headers['user-agent'],
+      deviceModel,
+      devicePlatform
+    );
     const nowIso = new Date().toISOString();
 
     // Update lightweight summary on the user doc so dashboard renders with zero extra collection scans
@@ -2026,6 +2156,14 @@ app.post(
     }
     if (carrierLabel) {
       user.lastCarrierLabel = carrierLabel;
+    }
+    if (userAgentLabel && (!user.lastDeviceLabel || deviceModel)) {
+      user.lastDeviceLabel = userAgentLabel;
+    }
+    // Backfill real phone model into the active session record if login happened before Client Hints arrived
+    if (deviceModel && session.userAgentLabel && !session.userAgentLabel.toLowerCase().includes(deviceModel.toLowerCase())) {
+      session.userAgentLabel = userAgentLabel;
+      await saveSession(session).catch(() => {});
     }
     const netLabel = formatNetworkLabel(
       networkType,
@@ -2071,6 +2209,7 @@ app.post(
       downlinkMbps,
       rttMs,
       ...(carrierLabel ? { carrierLabel } : {}),
+      ...(deviceModel ? { deviceModel } : {}),
       locationLabel,
       userAgentLabel,
       createdAt: nowIso,
@@ -2180,6 +2319,9 @@ app.put(
           user.avatarUrl = nextAvatarUrl;
         }
       }
+      if (typeof req.body?.avatarHtml === 'string') {
+        user.avatarHtml = sanitizeAvatarHtml(req.body.avatarHtml);
+      }
       await Promise.all([saveUser(user), addActivity('user', user.name, 'Updated personal profile settings.')]);
       res.json({
         ok: true,
@@ -2187,6 +2329,7 @@ app.put(
         greetingNote: user.greetingNote,
         avatarColor: user.avatarColor,
         avatarUrl: user.avatarUrl || '',
+        avatarHtml: user.avatarHtml || '',
       });
       return;
     }
@@ -2503,7 +2646,10 @@ app.get(
       return;
     }
     try {
-      const data = await tmdbFetchJson(apiKey, `/${type}/${idNum}?language=en-US`);
+      const data = await tmdbFetchJson(
+        apiKey,
+        `/${type}/${idNum}?language=en-US&append_to_response=videos,credits`
+      );
       const dateStr =
         type === 'tv'
           ? typeof data.first_air_date === 'string'
@@ -2529,6 +2675,69 @@ app.get(
                 episodeCount: Number(s.episode_count) || 0,
               }))
           : undefined;
+
+      // Runtime formatting
+      let runtime = '';
+      if (type === 'movie' && typeof data.runtime === 'number' && data.runtime > 0) {
+        const hrs = Math.floor(data.runtime / 60);
+        const mins = data.runtime % 60;
+        runtime = hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
+      } else if (type === 'tv') {
+        const numSeasons = Number(data.number_of_seasons) || (seasons?.length ?? 0);
+        const numEps = Number(data.number_of_episodes) || 0;
+        if (numSeasons > 0) {
+          runtime = `${numSeasons} ${numSeasons === 1 ? 'Season' : 'Seasons'}${numEps > 0 ? ` · ${numEps} Ep` : ''}`;
+        }
+      }
+
+      // Friendly language label
+      const LANG_MAP: Record<string, string> = {
+        en: 'English',
+        hi: 'Hindi',
+        ta: 'Tamil',
+        te: 'Telugu',
+        ml: 'Malayalam',
+        kn: 'Kannada',
+        bn: 'Bengali',
+        pa: 'Punjabi',
+        mr: 'Marathi',
+        ko: 'Korean',
+        ja: 'Japanese',
+        es: 'Spanish',
+        fr: 'French',
+      };
+      const origLang = typeof data.original_language === 'string' ? data.original_language.toLowerCase() : '';
+      const language = LANG_MAP[origLang] || (origLang ? origLang.toUpperCase() : '');
+      const tagline = typeof data.tagline === 'string' ? data.tagline.trim().slice(0, 160) : '';
+      const status = typeof data.status === 'string' ? data.status.trim().slice(0, 40) : '';
+
+      // Pick best official YouTube Trailer (fallback to Teaser)
+      const videosObj = (data.videos || {}) as { results?: Record<string, unknown>[] };
+      const videosList = Array.isArray(videosObj.results) ? videosObj.results : [];
+      const ytVideos = videosList.filter(
+        (v) =>
+          v &&
+          typeof v === 'object' &&
+          String(v.site || '').toLowerCase() === 'youtube' &&
+          typeof v.key === 'string' &&
+          v.key.length >= 6
+      );
+      const trailerPick =
+        ytVideos.find((v) => v.type === 'Trailer' && v.official === true) ||
+        ytVideos.find((v) => v.type === 'Trailer') ||
+        ytVideos.find((v) => v.type === 'Teaser') ||
+        ytVideos[0];
+      const trailerKey = trailerPick ? String(trailerPick.key) : '';
+      const trailerUrl = trailerKey ? `https://www.youtube.com/watch?v=${trailerKey}` : '';
+
+      // Top 5 cast members
+      const creditsObj = (data.credits || {}) as { cast?: Record<string, unknown>[] };
+      const castList = Array.isArray(creditsObj.cast) ? creditsObj.cast : [];
+      const cast = castList
+        .map((c) => (c && typeof c === 'object' && typeof c.name === 'string' ? c.name.trim() : ''))
+        .filter(Boolean)
+        .slice(0, 5);
+
       res.json({
         details: {
           tmdbId: Number(data.id),
@@ -2542,6 +2751,13 @@ app.get(
               ? Math.round(data.vote_average * 10) / 10
               : 0,
           genres,
+          runtime,
+          language,
+          tagline,
+          status,
+          trailerUrl,
+          trailerKey,
+          cast,
           ...(seasons ? { seasons } : {}),
         },
       });
@@ -2591,6 +2807,8 @@ app.post(
     const avatarUrlRaw =
       typeof req.body?.avatarUrl === 'string' ? req.body.avatarUrl.trim() : '';
     const avatarUrl = avatarUrlRaw && isSafeAvatarUrl(avatarUrlRaw) ? avatarUrlRaw : '';
+    const avatarHtml =
+      typeof req.body?.avatarHtml === 'string' ? sanitizeAvatarHtml(req.body.avatarHtml) : '';
 
     const nowIso = new Date().toISOString();
     const { hash, salt } = hashPassword(passcode);
@@ -2606,6 +2824,7 @@ app.post(
       greetingNote: greetingNote.slice(0, 160),
       avatarColor,
       avatarUrl,
+      avatarHtml,
       status: 'active',
       passwordHash: hash,
       passwordSalt: salt,
@@ -2621,6 +2840,7 @@ app.post(
       lastBatteryCharging: null,
       lastNetworkLabel: '',
       lastCarrierLabel: '',
+      lastDeviceLabel: '',
       lastLocationLabel: '',
       searchCount: 0,
       clickCount: 0,
@@ -2676,6 +2896,9 @@ app.put(
         res.status(400).json({ error: 'Avatar URL must be a valid image data URL or https:// URL.' });
         return;
       }
+    }
+    if (typeof body.avatarHtml === 'string') {
+      user.avatarHtml = sanitizeAvatarHtml(body.avatarHtml);
     }
     if (body.status === 'active' || body.status === 'suspended') {
       user.status = body.status;
@@ -2864,6 +3087,7 @@ app.delete(
     user.lastBatteryCharging = null;
     user.lastNetworkLabel = '';
     user.lastCarrierLabel = '';
+    user.lastDeviceLabel = '';
     await Promise.all([
       saveUser(user),
       addActivity('user', meta.admin?.name || 'Admin', `Cleared activity metrics for "${user.name}".`),
@@ -2881,12 +3105,18 @@ app.post(
     const { meta } = getReqAuth(req);
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
+    const customHtml =
+      typeof req.body?.customHtml === 'string' ? sanitizeAvatarHtml(req.body.customHtml) : '';
 
     if (label.length < 1 || label.length > 60) {
       res.status(400).json({ error: 'Please provide a short label (1–60 characters).' });
       return;
     }
-    if (!imageUrl || !isSafeAvatarUrl(imageUrl)) {
+    if (!imageUrl && !customHtml) {
+      res.status(400).json({ error: 'Upload an image, paste an image URL, or provide an HTML/CSS frame snippet.' });
+      return;
+    }
+    if (imageUrl && !isSafeAvatarUrl(imageUrl)) {
       res.status(400).json({ error: 'Please upload a valid PNG/JPG/WebP image or paste an https:// image URL.' });
       return;
     }
@@ -2896,6 +3126,7 @@ app.post(
       id: crypto.randomUUID(),
       label,
       imageUrl,
+      ...(customHtml ? { customHtml } : {}),
       accessMode: 'all_except',
       hiddenFromUserIds: [],
       allowedUserIds: [],
@@ -2905,7 +3136,11 @@ app.post(
 
     await Promise.all([
       saveAvatar(record),
-      addActivity('settings', meta.admin?.name || 'Admin', `Published profile picture "${label}".`),
+      addActivity(
+        'settings',
+        meta.admin?.name || 'Admin',
+        `Published ${customHtml ? 'animated HTML ' : ''}profile picture "${label}".`
+      ),
     ]);
     res.status(201).json({ ok: true, avatar: serializeAvatar(record) });
   })
@@ -2981,6 +3216,7 @@ app.post(
     }
 
     user.avatarUrl = avatar.imageUrl;
+    user.avatarHtml = avatar.customHtml || '';
     // Also ensure the assigned avatar is visible to that user
     if (avatar.accessMode === 'all_except') {
       avatar.hiddenFromUserIds = avatar.hiddenFromUserIds.filter((id) => id !== user.id);
@@ -3009,6 +3245,29 @@ app.delete(
       return;
     }
     await addActivity('settings', meta.admin?.name || 'Admin', `Deleted profile picture "${removed.label}".`);
+    res.json({ ok: true });
+  })
+);
+
+// Activity log delete routes
+app.delete(
+  '/api/admin/activity/:id',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const deleted = await removeActivityLog(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Activity log entry not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  })
+);
+
+app.delete(
+  '/api/admin/activity',
+  requireAdmin,
+  wrap(async (_req, res) => {
+    await clearActivityLogs();
     res.json({ ok: true });
   })
 );
@@ -3177,6 +3436,31 @@ function iconFileToDataUrl(iconFile: Express.Multer.File): { ok: true; url: stri
   return { ok: true, url: `data:${mime};base64,${iconFile.buffer.toString('base64')}` };
 }
 
+function parseCastList(raw: unknown): string[] {
+  let items: string[] = [];
+  if (Array.isArray(raw)) {
+    items = raw.map((x) => (typeof x === 'string' ? x.trim() : ''));
+  } else if (typeof raw === 'string' && raw.trim()) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          items = parsed.map((x) => (typeof x === 'string' ? x.trim() : ''));
+        }
+      } catch {
+        items = trimmed.split(',');
+      }
+    } else {
+      items = trimmed.split(',');
+    }
+  }
+  return items
+    .map((s) => s.trim().slice(0, 50))
+    .filter(Boolean)
+    .slice(0, 8);
+}
+
 app.post(
   '/api/admin/files',
   requireAdmin,
@@ -3204,6 +3488,24 @@ app.post(
       ratingRaw <= 10
         ? Math.round(ratingRaw * 10) / 10
         : null;
+    const runtime =
+      typeof req.body?.runtime === 'string' ? req.body.runtime.trim().slice(0, 60) : '';
+    const language =
+      typeof req.body?.language === 'string' ? req.body.language.trim().slice(0, 40) : '';
+    const tagline =
+      typeof req.body?.tagline === 'string' ? req.body.tagline.trim().slice(0, 160) : '';
+    const mediaStatus =
+      typeof req.body?.mediaStatus === 'string' ? req.body.mediaStatus.trim().slice(0, 40) : '';
+    const rawTrailerUrl =
+      typeof req.body?.trailerUrl === 'string' ? req.body.trailerUrl.trim() : '';
+    const trailerUrl = rawTrailerUrl && isSafeHttpUrl(rawTrailerUrl) ? rawTrailerUrl.slice(0, 300) : '';
+    const rawTrailerKey =
+      typeof req.body?.trailerKey === 'string' ? req.body.trailerKey.trim() : '';
+    const trailerKey =
+      /^[A-Za-z0-9_-]{6,20}$/.test(rawTrailerKey)
+        ? rawTrailerKey
+        : extractYoutubeKey(trailerUrl);
+    const cast = parseCastList(req.body?.cast);
 
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const version = typeof req.body?.version === 'string' ? req.body.version.trim() : '';
@@ -3279,6 +3581,13 @@ app.post(
       tmdbId,
       releaseYear,
       rating,
+      runtime,
+      language,
+      tagline,
+      mediaStatus,
+      trailerUrl,
+      trailerKey,
+      cast,
       directFileName: apkFile ? sanitizeDownloadFilename(apkFile.originalname) : '',
       directFileSize: apkFile ? apkFile.size : 0,
       storedFileName: apkFile?.filename || '',
@@ -3350,6 +3659,33 @@ app.put(
         body.rating !== '' && Number.isFinite(rVal) && rVal >= 0 && rVal <= 10
           ? Math.round(rVal * 10) / 10
           : null;
+    }
+    if (typeof body.runtime === 'string') {
+      file.runtime = body.runtime.trim().slice(0, 60);
+    }
+    if (typeof body.language === 'string') {
+      file.language = body.language.trim().slice(0, 40);
+    }
+    if (typeof body.tagline === 'string') {
+      file.tagline = body.tagline.trim().slice(0, 160);
+    }
+    if (typeof body.mediaStatus === 'string') {
+      file.mediaStatus = body.mediaStatus.trim().slice(0, 40);
+    }
+    if (typeof body.trailerUrl === 'string') {
+      const nextTrailer = body.trailerUrl.trim();
+      file.trailerUrl = nextTrailer && isSafeHttpUrl(nextTrailer) ? nextTrailer.slice(0, 300) : '';
+      const explicitKey = typeof body.trailerKey === 'string' ? body.trailerKey.trim() : '';
+      file.trailerKey =
+        /^[A-Za-z0-9_-]{6,20}$/.test(explicitKey) && nextTrailer
+          ? explicitKey
+          : extractYoutubeKey(file.trailerUrl || '');
+    } else if (typeof body.trailerKey === 'string') {
+      const explicitKey = body.trailerKey.trim();
+      file.trailerKey = /^[A-Za-z0-9_-]{6,20}$/.test(explicitKey) ? explicitKey : '';
+    }
+    if (body.cast !== undefined) {
+      file.cast = parseCastList(body.cast);
     }
     if (typeof body.externalUrl === 'string') {
       const nextUrl = body.externalUrl.trim();

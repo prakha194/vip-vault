@@ -37,6 +37,7 @@ export interface SessionInfo {
   email?: string;
   picture?: string;
   avatarUrl?: string;
+  avatarHtml?: string;
   avatarColor?: string;
   greetingNote?: string;
   sessionExpiresAt: string;
@@ -57,6 +58,7 @@ export interface VipUser {
   greetingNote: string;
   avatarColor: string;
   avatarUrl: string;
+  avatarHtml?: string;
   status: 'active' | 'suspended';
   createdAt: string;
   passwordUpdatedAt: string;
@@ -72,6 +74,7 @@ export interface VipUser {
   lastBatteryCharging: boolean | null;
   lastNetworkLabel: string;
   lastCarrierLabel: string;
+  lastDeviceLabel?: string;
   lastLocationLabel: string;
   searchCount: number;
   clickCount: number;
@@ -110,6 +113,13 @@ export interface TmdbDetails {
   posterUrl: string;
   rating: number;
   genres: string[];
+  runtime?: string;
+  language?: string;
+  tagline?: string;
+  status?: string;
+  trailerUrl?: string;
+  trailerKey?: string;
+  cast?: string[];
   seasons?: { seasonNumber: number; name: string; episodeCount: number }[];
 }
 
@@ -126,6 +136,13 @@ export interface VaultFile {
   tmdbId?: number | null;
   releaseYear?: string;
   rating?: number | null;
+  runtime?: string;
+  language?: string;
+  tagline?: string;
+  mediaStatus?: string;
+  trailerUrl?: string;
+  trailerKey?: string;
+  cast?: string[];
   directFileName: string;
   directFileSize: number;
   hasDirectFile: boolean;
@@ -141,6 +158,7 @@ export interface AvatarItem {
   id: string;
   label: string;
   imageUrl: string;
+  customHtml?: string;
   accessMode: FileAccessMode;
   hiddenFromUserIds: string[];
   allowedUserIds: string[];
@@ -174,6 +192,7 @@ export interface UserTelemetryEvent {
   downlinkMbps: number | null;
   rttMs: number | null;
   carrierLabel?: string;
+  deviceModel?: string;
   locationLabel: string;
   userAgentLabel: string;
   createdAt: string;

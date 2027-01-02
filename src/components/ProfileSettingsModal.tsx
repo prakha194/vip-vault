@@ -5,11 +5,12 @@ import { api, formatRemainingTime, getInitials } from '../lib/api';
 import { compressAvatarImage } from '../lib/image';
 import type { AvatarItem, SessionInfo } from '../types';
 import { VerifiedBadge } from './VerifiedBadge';
+import { AvatarDisplay } from './AvatarDisplay';
 
 const ACCENT_OPTIONS = ['#CFA35B', '#5B8FB9', '#6B9E78', '#A67C6D', '#8C7BAE', '#5A9B9B'];
 
 type PendingAvatarConfirm =
-  | { kind: 'exclusive'; targetUrl: string; label: string }
+  | { kind: 'exclusive'; targetUrl: string; targetHtml: string; label: string }
   | { kind: 'color'; hex: string }
   | { kind: 'upload' }
   | { kind: 'remove' };
@@ -34,6 +35,7 @@ export function ProfileSettingsModal({
   const [greetingNote, setGreetingNote] = useState(session.greetingNote || '');
   const [avatarColor, setAvatarColor] = useState(session.avatarColor || '#CFA35B');
   const [avatarUrl, setAvatarUrl] = useState(session.avatarUrl || '');
+  const [avatarHtml, setAvatarHtml] = useState(session.avatarHtml || '');
   const [avatars, setAvatars] = useState<AvatarItem[]>([]);
   const [loadingAvatars, setLoadingAvatars] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
@@ -72,8 +74,10 @@ export function ProfileSettingsModal({
   const hasCustomUploadedPic =
     session.role === 'user' &&
     !loadingAvatars &&
-    Boolean(avatarUrl) &&
-    !avatars.some((a) => a.imageUrl === avatarUrl);
+    (Boolean(avatarUrl) || Boolean(avatarHtml)) &&
+    !avatars.some(
+      (a) => a.imageUrl === avatarUrl && (a.customHtml || '') === (avatarHtml || '')
+    );
 
   async function handleAvatarUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -85,6 +89,7 @@ export function ProfileSettingsModal({
     try {
       const dataUrl = await compressAvatarImage(file, 256, 0.82);
       setAvatarUrl(dataUrl);
+      setAvatarHtml('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not process image.');
     } finally {
@@ -93,12 +98,18 @@ export function ProfileSettingsModal({
   }
 
   function handleSelectExclusivePic(av: AvatarItem) {
-    if (avatarUrl === av.imageUrl) return;
+    if (avatarUrl === av.imageUrl && (avatarHtml || '') === (av.customHtml || '')) return;
     if (hasCustomUploadedPic) {
-      setPendingConfirm({ kind: 'exclusive', targetUrl: av.imageUrl, label: av.label });
+      setPendingConfirm({
+        kind: 'exclusive',
+        targetUrl: av.imageUrl,
+        targetHtml: av.customHtml || '',
+        label: av.label,
+      });
       return;
     }
     setAvatarUrl(av.imageUrl);
+    setAvatarHtml(av.customHtml || '');
   }
 
   function handleSelectColor(hex: string) {
@@ -123,6 +134,7 @@ export function ProfileSettingsModal({
       return;
     }
     setAvatarUrl('');
+    setAvatarHtml('');
   }
 
   async function handleSaveProfile(e: FormEvent) {
@@ -136,6 +148,7 @@ export function ProfileSettingsModal({
         greetingNote: session.role === 'user' ? greetingNote.trim() : undefined,
         avatarColor: session.role === 'user' ? avatarColor : undefined,
         avatarUrl: session.role === 'user' ? avatarUrl : undefined,
+        avatarHtml: session.role === 'user' ? avatarHtml : undefined,
       });
       await onUpdated();
       setSuccess('Profile updated.');
@@ -195,21 +208,15 @@ export function ProfileSettingsModal({
       <div className="relative w-full max-w-lg max-h-[90vh] overflow-y-auto bg-[#12151C] border border-white/10 rounded-xl shadow-2xl">
         <div className="sticky top-0 z-10 bg-[#12151C] flex items-center justify-between px-6 py-4 border-b border-white/8">
           <div className="flex items-center gap-3 min-w-0">
-            <div
-              className="w-10 h-10 rounded-lg flex items-center justify-center text-sm font-semibold text-[#0B0D11] shrink-0 overflow-hidden"
-              style={{ backgroundColor: session.role === 'user' ? avatarColor : '#CFA35B' }}
-            >
-              {previewSrc ? (
-                <img
-                  src={previewSrc}
-                  alt={session.name}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                getInitials(name || session.name)
-              )}
-            </div>
+            <AvatarDisplay
+              src={previewSrc}
+              html={session.role === 'user' ? avatarHtml : ''}
+              name={name || session.name}
+              color={session.role === 'user' ? avatarColor : '#CFA35B'}
+              className="w-10 h-10"
+              textClassName="text-sm"
+              roundedClass="rounded-lg"
+            />
             <div className="min-w-0">
               <h2 className="text-base font-semibold text-[#F2F4F7] flex items-center gap-1.5 truncate">
                 <span className="truncate">Profile Settings</span>
@@ -285,20 +292,15 @@ export function ProfileSettingsModal({
               {session.role === 'user' && (
                 <div className="p-3.5 rounded-xl bg-[#0B0D11] border border-white/8 space-y-3">
                   <div className="flex items-center gap-3.5">
-                    <div
-                      className="w-14 h-14 rounded-xl flex items-center justify-center text-base font-semibold text-[#0B0D11] shrink-0 overflow-hidden ring-1 ring-white/10"
-                      style={{ backgroundColor: avatarColor }}
-                    >
-                      {avatarUrl ? (
-                        <img
-                          src={avatarUrl}
-                          alt={name || session.name}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        getInitials(name || session.name)
-                      )}
-                    </div>
+                    <AvatarDisplay
+                      src={avatarUrl}
+                      html={avatarHtml}
+                      name={name || session.name}
+                      color={avatarColor}
+                      className="w-14 h-14 ring-1 ring-white/10"
+                      textClassName="text-base"
+                      roundedClass="rounded-xl"
+                    />
                     <div className="flex-1 min-w-0 space-y-2">
                       <div className="text-xs font-medium text-[#CBD2DC]">Profile Picture</div>
                       <div className="flex flex-wrap items-center gap-2">
@@ -318,7 +320,7 @@ export function ProfileSettingsModal({
                           <Upload className="w-3.5 h-3.5 text-[#CFA35B]" />
                           {uploadingAvatar ? 'Resizing...' : 'Upload My Own'}
                         </button>
-                        {avatarUrl && (
+                        {(avatarUrl || avatarHtml) && (
                           <button
                             type="button"
                             onClick={handleRemoveButtonClick}
@@ -339,24 +341,33 @@ export function ProfileSettingsModal({
                       <div className="text-[11px] text-[#9CA3AF]">Choose Exclusive Profile Pic</div>
                       <div className="grid grid-cols-5 sm:grid-cols-6 gap-2">
                         {avatars.map((av) => {
-                          const selected = avatarUrl === av.imageUrl;
+                          const selected =
+                            avatarUrl === av.imageUrl &&
+                            (avatarHtml || '') === (av.customHtml || '');
                           return (
                             <button
                               key={av.id}
                               type="button"
                               title={av.label}
                               onClick={() => handleSelectExclusivePic(av)}
-                              className={`relative aspect-square rounded-lg overflow-hidden border transition-all ${
+                              className={`relative aspect-square rounded-lg overflow-hidden border transition-all flex items-center justify-center bg-[#12151C] ${
                                 selected
                                   ? 'border-[#CFA35B] ring-2 ring-[#CFA35B]/60 scale-105'
                                   : 'border-white/10 hover:border-white/30'
                               }`}
                             >
-                              <img
+                              <AvatarDisplay
                                 src={av.imageUrl}
-                                alt={av.label}
-                                className="w-full h-full object-cover"
+                                html={av.customHtml}
+                                name={av.label}
+                                className="w-full h-full"
+                                roundedClass="rounded-lg"
                               />
+                              {av.customHtml && (
+                                <span className="absolute bottom-0.5 right-0.5 px-1 py-0 rounded bg-black/75 text-[8px] font-semibold text-[#CFA35B] leading-tight">
+                                  FX
+                                </span>
+                              )}
                             </button>
                           );
                         })}
@@ -577,13 +588,16 @@ export function ProfileSettingsModal({
                     setPendingConfirm(null);
                     if (action.kind === 'exclusive') {
                       setAvatarUrl(action.targetUrl);
+                      setAvatarHtml(action.targetHtml);
                     } else if (action.kind === 'color') {
                       setAvatarColor(action.hex);
                       setAvatarUrl('');
+                      setAvatarHtml('');
                     } else if (action.kind === 'upload') {
                       fileInputRef.current?.click();
                     } else {
                       setAvatarUrl('');
+                      setAvatarHtml('');
                     }
                   }}
                   className="flex-1 px-3.5 py-2.5 rounded-lg bg-red-500/90 text-white text-xs font-semibold hover:bg-red-500"
