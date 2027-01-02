@@ -36,6 +36,7 @@ export function ProfileSettingsModal({
   const [avatarColor, setAvatarColor] = useState(session.avatarColor || '#CFA35B');
   const [avatarUrl, setAvatarUrl] = useState(session.avatarUrl || '');
   const [avatarHtml, setAvatarHtml] = useState(session.avatarHtml || '');
+  const [avatarFrameHtml, setAvatarFrameHtml] = useState(session.avatarFrameHtml || '');
   const [savedAvatars, setSavedAvatars] = useState<string[]>(
     Array.isArray(session.savedAvatars) ? session.savedAvatars : []
   );
@@ -74,8 +75,11 @@ export function ProfileSettingsModal({
     };
   }, [session.role]);
 
+  const exclusivePics = avatars.filter((a) => a.kind !== 'frame');
+  const outerFrames = avatars.filter((a) => a.kind === 'frame');
+
   const isExclusivePic = (url: string, html: string) =>
-    avatars.some((a) => a.imageUrl === url && (a.customHtml || '') === (html || ''));
+    exclusivePics.some((a) => a.imageUrl === url && (a.customHtml || '') === (html || ''));
 
   const hasCustomUploadedPic =
     session.role === 'user' &&
@@ -163,6 +167,7 @@ export function ProfileSettingsModal({
         avatarColor: session.role === 'user' ? avatarColor : undefined,
         avatarUrl: session.role === 'user' ? avatarUrl : undefined,
         avatarHtml: session.role === 'user' ? avatarHtml : undefined,
+        avatarFrameHtml: session.role === 'user' ? avatarFrameHtml : undefined,
         savedAvatars: session.role === 'user' ? savedAvatars : undefined,
       });
       await onUpdated();
@@ -226,6 +231,7 @@ export function ProfileSettingsModal({
             <AvatarDisplay
               src={previewSrc}
               html={session.role === 'user' ? avatarHtml : ''}
+              frameHtml={session.role === 'user' ? avatarFrameHtml : ''}
               name={name || session.name}
               color={session.role === 'user' ? avatarColor : '#CFA35B'}
               className="w-10 h-10"
@@ -310,6 +316,7 @@ export function ProfileSettingsModal({
                     <AvatarDisplay
                       src={avatarUrl}
                       html={avatarHtml}
+                      frameHtml={avatarFrameHtml}
                       name={name || session.name}
                       color={avatarColor}
                       className="w-14 h-14 ring-1 ring-white/10"
@@ -392,11 +399,11 @@ export function ProfileSettingsModal({
 
                   {loadingAvatars ? (
                     <div className="text-[11px] text-[#6B7280]">Loading exclusive profile pics...</div>
-                  ) : avatars.length > 0 ? (
+                  ) : exclusivePics.length > 0 ? (
                     <div className="pt-2 border-t border-white/8 space-y-2">
                       <div className="text-[11px] text-[#9CA3AF]">Choose Exclusive Profile Pic</div>
                       <div className="grid grid-cols-5 sm:grid-cols-6 gap-2">
-                        {avatars.map((av) => {
+                        {exclusivePics.map((av) => {
                           const selected =
                             avatarUrl === av.imageUrl &&
                             (avatarHtml || '') === (av.customHtml || '');
@@ -430,6 +437,63 @@ export function ProfileSettingsModal({
                       </div>
                     </div>
                   ) : null}
+
+                  {!loadingAvatars && outerFrames.length > 0 && (
+                    <div className="pt-2 border-t border-white/8 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] text-[#9CA3AF]">Choose Outer Frame</span>
+                        {avatarFrameHtml && (
+                          <button
+                            type="button"
+                            onClick={() => setAvatarFrameHtml('')}
+                            className="text-[10px] text-[#9CA3AF] hover:text-red-300"
+                          >
+                            Remove frame
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-5 sm:grid-cols-6 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setAvatarFrameHtml('')}
+                          title="No Frame"
+                          className={`aspect-square rounded-lg border text-[10px] font-medium flex items-center justify-center bg-[#12151C] ${
+                            !avatarFrameHtml
+                              ? 'border-[#CFA35B] text-[#CFA35B]'
+                              : 'border-white/10 text-[#6B7280] hover:border-white/30'
+                          }`}
+                        >
+                          None
+                        </button>
+                        {outerFrames.map((fr) => {
+                          const selected = (avatarFrameHtml || '') === (fr.customHtml || '');
+                          return (
+                            <button
+                              key={fr.id}
+                              type="button"
+                              title={fr.label}
+                              onClick={() => setAvatarFrameHtml(fr.customHtml || '')}
+                              className={`relative aspect-square rounded-lg overflow-hidden border transition-all flex items-center justify-center bg-[#12151C] ${
+                                selected
+                                  ? 'border-[#CFA35B] ring-2 ring-[#CFA35B]/60 scale-105'
+                                  : 'border-white/10 hover:border-white/30'
+                              }`}
+                            >
+                              <AvatarDisplay
+                                src={avatarUrl}
+                                html={avatarHtml}
+                                frameHtml={fr.customHtml}
+                                name={name || session.name}
+                                color={avatarColor}
+                                className="w-full h-full"
+                                roundedClass="rounded-lg"
+                              />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 

@@ -2,11 +2,14 @@ import type {
   AdminDashboardData,
   AvatarItem,
   FileAccessMode,
+  NotificationItem,
   PublicVaultConfig,
   SessionInfo,
   TmdbDetails,
   TmdbSearchResult,
   UserMetricsResponse,
+  UserRequestCategory,
+  UserRequestItem,
   VaultFile,
   VaultSettings,
 } from '../types';
@@ -113,6 +116,7 @@ export const api = {
     avatarColor?: string;
     avatarUrl?: string;
     avatarHtml?: string;
+    avatarFrameHtml?: string;
     savedAvatars?: string[];
   }): Promise<{ ok: boolean }> {
     return requestJson('/api/profile', {
@@ -216,6 +220,7 @@ export const api = {
       avatarColor: string;
       avatarUrl: string;
       avatarHtml: string;
+      avatarFrameHtml: string;
       status: 'active' | 'suspended';
     }>
   ): Promise<{ ok: boolean }> {
@@ -295,6 +300,7 @@ export const api = {
     label: string;
     imageUrl: string;
     customHtml?: string;
+    kind?: 'pic' | 'frame';
   }): Promise<{ ok: boolean; avatar: AvatarItem }> {
     return requestJson('/api/admin/avatars', {
       method: 'POST',
@@ -327,6 +333,85 @@ export const api = {
 
   deleteAvatar(id: string): Promise<{ ok: boolean }> {
     return requestJson(`/api/admin/avatars/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // User member requests (APK, Movie, Series, Download Link, Update, Complaint, Suggestion)
+  submitUserRequest(payload: {
+    category: UserRequestCategory;
+    title: string;
+    description: string;
+  }): Promise<{ ok: boolean; request: UserRequestItem }> {
+    return requestJson('/api/user-requests', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getMyUserRequests(): Promise<{ requests: UserRequestItem[] }> {
+    return requestJson('/api/user-requests/mine');
+  },
+
+  replyUserRequest(
+    id: string,
+    payload: { reply: string; replyHtml?: string; sendNotification?: boolean }
+  ): Promise<{ ok: boolean; request: UserRequestItem }> {
+    return requestJson(`/api/admin/user-requests/${encodeURIComponent(id)}/reply`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteUserRequest(id: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/admin/user-requests/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // Notifications
+  getNotifications(): Promise<{ notifications: NotificationItem[]; unreadCount: number }> {
+    return requestJson('/api/notifications');
+  },
+
+  markNotificationsRead(notificationId?: string): Promise<{ ok: boolean; unreadCount: number }> {
+    return requestJson('/api/notifications/mark-read', {
+      method: 'POST',
+      body: JSON.stringify(notificationId ? { notificationId } : {}),
+    });
+  },
+
+  createNotification(payload: {
+    title: string;
+    message?: string;
+    html?: string;
+    targetMode: 'all' | 'only_selected';
+    targetUserIds?: string[];
+  }): Promise<{ ok: boolean; notification: NotificationItem }> {
+    return requestJson('/api/admin/notifications', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateNotification(
+    id: string,
+    payload: {
+      title: string;
+      message?: string;
+      html?: string;
+      targetMode: 'all' | 'only_selected';
+      targetUserIds?: string[];
+    }
+  ): Promise<{ ok: boolean; notification: NotificationItem }> {
+    return requestJson(`/api/admin/notifications/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteNotification(id: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/admin/notifications/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
   },

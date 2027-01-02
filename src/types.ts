@@ -38,6 +38,7 @@ export interface SessionInfo {
   picture?: string;
   avatarUrl?: string;
   avatarHtml?: string;
+  avatarFrameHtml?: string;
   savedAvatars?: string[];
   avatarColor?: string;
   greetingNote?: string;
@@ -60,6 +61,7 @@ export interface VipUser {
   avatarColor: string;
   avatarUrl: string;
   avatarHtml?: string;
+  avatarFrameHtml?: string;
   status: 'active' | 'suspended';
   createdAt: string;
   passwordUpdatedAt: string;
@@ -76,6 +78,7 @@ export interface VipUser {
   lastNetworkLabel: string;
   lastCarrierLabel: string;
   lastDeviceLabel?: string;
+  lastDeviceModel?: string;
   lastLocationLabel: string;
   searchCount: number;
   clickCount: number;
@@ -161,9 +164,51 @@ export interface AvatarItem {
   label: string;
   imageUrl: string;
   customHtml?: string;
+  kind?: 'pic' | 'frame';
   accessMode: FileAccessMode;
   hiddenFromUserIds: string[];
   allowedUserIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type UserRequestCategory =
+  | 'apk'
+  | 'movie'
+  | 'series'
+  | 'download_link'
+  | 'update'
+  | 'complaint'
+  | 'suggestion';
+
+export interface UserRequestItem {
+  id: string;
+  userId: string;
+  userName: string;
+  username: string;
+  category: UserRequestCategory;
+  title: string;
+  description: string;
+  status: 'pending' | 'replied';
+  adminReply: string;
+  adminReplyHtml: string;
+  repliedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  title: string;
+  message: string;
+  html: string;
+  targetMode: 'all' | 'only_selected';
+  targetUserIds: string[];
+  targetUsername?: string;
+  linkedRequestId?: string;
+  readByUserIds?: string[];
+  isRead?: boolean;
+  createdBy: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -259,6 +304,8 @@ export interface AdminDashboardData {
   users: VipUser[];
   files: VaultFile[];
   avatars: AvatarItem[];
+  userRequests: UserRequestItem[];
+  notifications: NotificationItem[];
   signupRequests: SignupRequest[];
   sessions: ActiveSessionRecord[];
   activityLogs: ActivityLog[];
@@ -267,6 +314,7 @@ export interface AdminDashboardData {
     totalUsers: number;
     publishedFiles: number;
     pendingRequests: number;
+    pendingMemberRequests: number;
     totalDownloads: number;
     activeSessions: number;
   };

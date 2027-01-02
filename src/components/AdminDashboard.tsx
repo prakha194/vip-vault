@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import {
   Activity,
   ArrowLeft,
+  Bell,
   BatteryCharging,
   BatteryMedium,
   Check,
@@ -23,12 +24,14 @@ import {
   Lock,
   LogOut,
   MapPin,
+  MessageSquarePlus,
   MonitorSmartphone,
   MoreVertical,
   MousePointerClick,
   Plus,
   RefreshCw,
   Search,
+  Send,
   Settings,
   ShieldCheck,
   Smile,
@@ -56,22 +59,30 @@ import { formatBatteryLabel, formatNetworkLabel, splitDeviceLabel } from '../lib
 import type {
   AdminDashboardData,
   AvatarItem,
+  NotificationItem,
   SessionInfo,
   SignupRequest,
   TelemetryEventType,
   UserMetricsResponse,
+  UserRequestItem,
   VaultFile,
   VaultFileType,
   VaultSettings,
   VipUser,
 } from '../types';
 import { AppIcon } from './AppIcon';
-import { AVATAR_HTML_EXAMPLES, AvatarDisplay } from './AvatarDisplay';
+import {
+  AVATAR_HTML_EXAMPLES,
+  AvatarDisplay,
+  NOTIFICATION_HTML_EXAMPLES,
+  OUTER_FRAME_EXAMPLES,
+  SafeHtmlBox,
+} from './AvatarDisplay';
 import { FileEditorModal } from './FileEditorModal';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
 import { VerifiedBadge } from './VerifiedBadge';
 
-type AdminTab = 'overview' | 'files' | 'users' | 'avatars' | 'requests' | 'sessions' | 'settings';
+type AdminTab = 'overview' | 'files' | 'users' | 'avatars' | 'notifications' | 'requests' | 'sessions' | 'settings';
 
 const AVATAR_COLORS = ['#CFA35B', '#5B8FB9', '#6B9E78', '#A67C6D', '#8C7BAE', '#5A9B9B'];
 
@@ -159,8 +170,28 @@ export function AdminDashboard({
   const [confirmDeleteLogId, setConfirmDeleteLogId] = useState<string | 'ALL' | null>(null);
   const [deletingLog, setDeletingLog] = useState(false);
 
+  // Requests sub-tab & Member Request reply state
+  const [requestsSubTab, setRequestsSubTab] = useState<'member' | 'signup'>('member');
+  const [replyingReqId, setReplyingReqId] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState('');
+  const [replyHtml, setReplyHtml] = useState('');
+  const [replyUseHtml, setReplyUseHtml] = useState(false);
+  const [replyBusy, setReplyBusy] = useState(false);
+
+  // Notifications create/edit state
+  const [editingNotifId, setEditingNotifId] = useState<string | null>(null);
+  const [notifTitle, setNotifTitle] = useState('');
+  const [notifMessage, setNotifMessage] = useState('');
+  const [notifHtml, setNotifHtml] = useState('');
+  const [notifUseHtml, setNotifUseHtml] = useState(false);
+  const [notifTargetMode, setNotifTargetMode] = useState<'all' | 'only_selected'>('all');
+  const [notifTargetIds, setNotifTargetIds] = useState<string[]>([]);
+  const [notifSaving, setNotifSaving] = useState(false);
+  const [confirmDeleteNotif, setConfirmDeleteNotif] = useState<NotificationItem | null>(null);
+  const [confirmDeleteMemberReq, setConfirmDeleteMemberReq] = useState<UserRequestItem | null>(null);
+
   // Avatar library publish form state
-  const [avatarMode, setAvatarMode] = useState<'image' | 'html'>('image');
+  const [avatarMode, setAvatarMode] = useState<'image' | 'html' | 'frame'>('image');
   const [newAvatarLabel, setNewAvatarLabel] = useState('');
   const [newAvatarUrl, setNewAvatarUrl] = useState('');
   const [newAvatarHtml, setNewAvatarHtml] = useState('');
@@ -441,21 +472,27 @@ export function AdminDashboard({
       setAvatarFormError('Please enter a short label for this profile picture.');
       return;
     }
-    const trimmedHtml = avatarMode === 'html' ? newAvatarHtml.trim() : '';
+    const isFrameMode = avatarMode === 'frame';
+    const trimmedHtml = avatarMode === 'html' || isFrameMode ? newAvatarHtml.trim() : '';
     if (avatarMode === 'image' && !newAvatarUrl.trim()) {
       setAvatarFormError('Upload an image or paste an image URL first.');
       return;
     }
+    if (isFrameMode && !trimmedHtml) {
+      setAvatarFormError('Add HTML/CSS code for the outer frame or click an example snippet.');
+      return;
+    }
     if (avatarMode === 'html' && !trimmedHtml && !newAvatarUrl.trim()) {
-      setAvatarFormError('Add HTML/CSS frame code or pick an example snippet first.');
+      setAvatarFormError('Add HTML/CSS code or pick an example snippet first.');
       return;
     }
     setAvatarSaving(true);
     try {
       const res = await api.createAvatar({
         label: newAvatarLabel.trim(),
-        imageUrl: newAvatarUrl.trim(),
+        imageUrl: isFrameMode ? '' : newAvatarUrl.trim(),
         customHtml: trimmedHtml || undefined,
+        kind: isFrameMode ? 'frame' : 'pic',
       });
       setData((prev) => (prev ? { ...prev, avatars: [res.avatar, ...prev.avatars] } : prev));
       setNewAvatarLabel('');
@@ -796,18 +833,180 @@ export function AdminDashboard({
     );
   };
 
+  function resetNotifForm() {
+    setEditingNotifId(null);
+    setNotifTitle('');
+    setNotifMessage('');
+    setNotifHtml('');
+    setNotifUseHtml(false);
+    setNotifTargetMode('all');
+    setNotifTargetIds([]);
+  }
+
+  function startEditNotif(n: NotificationItem) {
+    setEditingNotifId(n.id);
+    setNotifTitle(n.title);
+    setNotifMessage(n.message || '');
+    setNotifHtml(n.html || '');
+    setNotifUseHtml(Boolean(n.html));
+    setNotifTargetMode(n.targetMode);
+    setNotifTargetIds(Array.isArray(n.targetUserIds) ? n.targetUserIds : []);
+  }
+
+  async function handleSaveNotification(e: FormEvent) {
+    e.preventDefault();
+    if (!notifTitle.trim()) {
+      showToast('Please enter a notification title.');
+      return;
+    }
+    if (!notifMessage.trim() && !notifHtml.trim()) {
+      showToast('Please enter a message or HTML content.');
+      return;
+    }
+    if (notifTargetMode === 'only_selected' && notifTargetIds.length === 0) {
+      showToast('Select at least one user, or toggle Send to All.');
+      return;
+    }
+    setNotifSaving(true);
+    try {
+      const payload = {
+        title: notifTitle.trim(),
+        message: notifMessage.trim(),
+        html: notifUseHtml ? notifHtml.trim() : '',
+        targetMode: notifTargetMode,
+        targetUserIds: notifTargetMode === 'only_selected' ? notifTargetIds : [],
+      };
+      if (editingNotifId) {
+        const res = await api.updateNotification(editingNotifId, payload);
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                notifications: prev.notifications.map((n) =>
+                  n.id === editingNotifId ? res.notification : n
+                ),
+              }
+            : prev
+        );
+        showToast('Notification updated.');
+      } else {
+        const res = await api.createNotification(payload);
+        setData((prev) =>
+          prev
+            ? { ...prev, notifications: [res.notification, ...(prev.notifications || [])] }
+            : prev
+        );
+        showToast('Notification sent!');
+      }
+      resetNotifForm();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not save notification.');
+    } finally {
+      setNotifSaving(false);
+    }
+  }
+
+  async function handleConfirmDeleteNotif() {
+    if (!confirmDeleteNotif) return;
+    try {
+      await api.deleteNotification(confirmDeleteNotif.id);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              notifications: (prev.notifications || []).filter((n) => n.id !== confirmDeleteNotif.id),
+            }
+          : prev
+      );
+      if (editingNotifId === confirmDeleteNotif.id) resetNotifForm();
+      showToast('Notification deleted.');
+      setConfirmDeleteNotif(null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Delete failed.');
+    }
+  }
+
+  async function handleReplyMemberRequest(item: UserRequestItem) {
+    if (!replyText.trim() && !replyHtml.trim()) {
+      showToast('Write a reply message or HTML response first.');
+      return;
+    }
+    setReplyBusy(true);
+    try {
+      const res = await api.replyUserRequest(item.id, {
+        reply: replyText.trim(),
+        replyHtml: replyUseHtml ? replyHtml.trim() : '',
+        sendNotification: true,
+      });
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              userRequests: (prev.userRequests || []).map((r) =>
+                r.id === item.id ? res.request : r
+              ),
+              stats: {
+                ...prev.stats,
+                pendingMemberRequests: (prev.userRequests || []).filter(
+                  (r) => r.id !== item.id && r.status === 'pending'
+                ).length,
+              },
+            }
+          : prev
+      );
+      setReplyingReqId(null);
+      setReplyText('');
+      setReplyHtml('');
+      setReplyUseHtml(false);
+      showToast(`Reply sent to @${item.username} via notification!`);
+      await loadDashboard();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not send reply.');
+    } finally {
+      setReplyBusy(false);
+    }
+  }
+
+  async function handleConfirmDeleteMemberReq() {
+    if (!confirmDeleteMemberReq) return;
+    try {
+      await api.deleteUserRequest(confirmDeleteMemberReq.id);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              userRequests: (prev.userRequests || []).filter((r) => r.id !== confirmDeleteMemberReq.id),
+            }
+          : prev
+      );
+      setConfirmDeleteMemberReq(null);
+      showToast('Request deleted.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Delete failed.');
+    }
+  }
+
+  const totalPendingReqBadge =
+    (data?.stats.pendingRequests || 0) + (data?.stats.pendingMemberRequests || 0);
+
   const navItems: { id: AdminTab; label: string; icon: typeof LayoutDashboard; count?: number }[] = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'files', label: 'Files', icon: FolderArchive, count: data?.stats.publishedFiles },
     { id: 'users', label: 'VIP Users', icon: Users, count: data?.stats.totalUsers },
     { id: 'avatars', label: 'Profile Pics', icon: ImageIcon, count: data?.avatars?.length },
     {
-      id: 'requests',
-      label: 'Signups',
-      icon: UserPlus,
-      count: data?.stats.pendingRequests || undefined,
+      id: 'notifications',
+      label: 'Notifications',
+      icon: Bell,
+      count: data?.notifications?.length || undefined,
     },
     { id: 'sessions', label: 'Sessions & Logs', icon: Activity },
+    {
+      id: 'requests',
+      label: 'Requests',
+      icon: MessageSquarePlus,
+      count: totalPendingReqBadge || undefined,
+    },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
@@ -1548,6 +1747,7 @@ export function AdminDashboard({
                               <AvatarDisplay
                                 src={userMetrics.user.avatarUrl}
                                 html={userMetrics.user.avatarHtml}
+                                frameHtml={userMetrics.user.avatarFrameHtml}
                                 name={userMetrics.user.name}
                                 color={userMetrics.user.avatarColor}
                                 className="w-14 h-14 ring-1 ring-white/10"
@@ -1646,10 +1846,28 @@ export function AdminDashboard({
                             </div>
                           </div>
                           {(() => {
-                            const parsedDev = splitDeviceLabel(
+                            const rawDev =
                               userMetrics.user.lastDeviceLabel ||
-                                userMetrics.sessions?.[0]?.userAgentLabel
-                            );
+                              userMetrics.sessions?.[0]?.userAgentLabel ||
+                              '';
+                            const parsedDev = splitDeviceLabel(rawDev);
+                            const savedModel = (userMetrics.user.lastDeviceModel || '').trim();
+                            const isFirefox = /firefox/i.test(rawDev);
+                            const isSafari = /safari/i.test(rawDev) && !/chrome/i.test(rawDev);
+                            const displayModel =
+                              parsedDev.model !== 'Unavailable'
+                                ? parsedDev.model
+                                : savedModel
+                                  ? `${savedModel}`
+                                  : isFirefox
+                                    ? 'Hidden by Firefox'
+                                    : isSafari
+                                      ? 'Hidden by Safari'
+                                      : 'Unavailable';
+                            const modelSub =
+                              parsedDev.model === 'Unavailable' && savedModel && (isFirefox || isSafari)
+                                ? 'Last seen on Chrome'
+                                : '';
                             return (
                               <>
                                 <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0">
@@ -1658,8 +1876,11 @@ export function AdminDashboard({
                                     <span className="truncate">Model</span>
                                   </div>
                                   <div className="mt-1 font-medium text-[#F2F4F7] break-words">
-                                    {parsedDev.model}
+                                    {displayModel}
                                   </div>
+                                  {modelSub && (
+                                    <div className="text-[10px] text-[#6B7280] mt-0.5">{modelSub}</div>
+                                  )}
                                 </div>
                                 <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0">
                                   <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
@@ -1876,7 +2097,13 @@ export function AdminDashboard({
                                 ev.downlinkMbps,
                                 ev.carrierLabel
                               );
-                              const batText = formatBatteryLabel(ev.batteryPercent, ev.batteryCharging);
+                              const rawBatText = formatBatteryLabel(ev.batteryPercent, ev.batteryCharging);
+                              const batText =
+                                ev.batteryPercent === null && /firefox/i.test(ev.userAgentLabel || '')
+                                  ? 'Blocked by Firefox'
+                                  : ev.batteryPercent === null && /safari/i.test(ev.userAgentLabel || '') && !/chrome/i.test(ev.userAgentLabel || '')
+                                    ? 'Blocked by Safari'
+                                    : rawBatText;
                               return (
                                 <div key={ev.id} className="px-5 py-3.5 space-y-1.5 text-xs">
                                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2001,6 +2228,7 @@ export function AdminDashboard({
                                 <AvatarDisplay
                                   src={user.avatarUrl}
                                   html={user.avatarHtml}
+                                  frameHtml={user.avatarFrameHtml}
                                   name={user.name}
                                   color={user.avatarColor}
                                   className="w-10 h-10"
@@ -2155,7 +2383,7 @@ export function AdminDashboard({
                           Upload a static image or build an animated HTML/CSS frame. Use <strong className="text-[#E5E7EB]">⋮</strong> on any pic to control user access.
                         </p>
                       </div>
-                      <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#0B0D11] border border-white/10 self-start">
+                      <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#0B0D11] border border-white/10 self-start">
                         <button
                           type="button"
                           onClick={() => setAvatarMode('image')}
@@ -2178,7 +2406,19 @@ export function AdminDashboard({
                           }`}
                         >
                           <Code2 className="w-3.5 h-3.5 text-[#CFA35B]" />
-                          HTML / Animated
+                          HTML Pic
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAvatarMode('frame')}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                            avatarMode === 'frame'
+                              ? 'bg-[#1D2432] text-[#F2F4F7]'
+                              : 'text-[#9CA3AF] hover:text-[#F2F4F7]'
+                          }`}
+                        >
+                          <Star className="w-3.5 h-3.5 text-[#CFA35B]" />
+                          Outer Frame
                         </button>
                       </div>
                     </div>
@@ -2191,7 +2431,16 @@ export function AdminDashboard({
 
                     <div className="flex flex-col sm:flex-row gap-4 items-start">
                       <div className="w-20 h-20 rounded-xl bg-[#0B0D11] border border-white/10 flex items-center justify-center overflow-hidden shrink-0">
-                        {(avatarMode === 'html' && newAvatarHtml.trim()) || newAvatarUrl ? (
+                        {avatarMode === 'frame' ? (
+                          <AvatarDisplay
+                            src={newAvatarUrl}
+                            frameHtml={newAvatarHtml}
+                            name="VIP"
+                            color="#2A3140"
+                            className="w-20 h-20"
+                            roundedClass="rounded-xl"
+                          />
+                        ) : (avatarMode === 'html' && newAvatarHtml.trim()) || newAvatarUrl ? (
                           <AvatarDisplay
                             src={newAvatarUrl}
                             html={avatarMode === 'html' ? newAvatarHtml : ''}
@@ -2234,14 +2483,15 @@ export function AdminDashboard({
                           </div>
                         </div>
 
-                        {avatarMode === 'html' && (
+                        {(avatarMode === 'html' || avatarMode === 'frame') && (
                           <div className="space-y-2">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <label className="text-xs font-medium text-[#CBD2DC]">
-                                HTML / CSS Code <span className="text-[#6B7280]">(sandboxed · scripts stripped)</span>
+                                {avatarMode === 'frame' ? 'Outer Frame HTML / CSS' : 'HTML / CSS Code'}{' '}
+                                <span className="text-[#6B7280]">(sandboxed · scripts stripped)</span>
                               </label>
                               <div className="flex flex-wrap items-center gap-1.5">
-                                {AVATAR_HTML_EXAMPLES.map((ex) => (
+                                {(avatarMode === 'frame' ? OUTER_FRAME_EXAMPLES : AVATAR_HTML_EXAMPLES).map((ex) => (
                                   <button
                                     key={ex.name}
                                     type="button"
@@ -2261,9 +2511,15 @@ export function AdminDashboard({
                               value={newAvatarHtml}
                               onChange={(e) => setNewAvatarHtml(e.target.value)}
                               spellCheck={false}
-                              placeholder={`Paste HTML + CSS here. Use {{IMAGE}} inside <img src="{{IMAGE}}" /> to insert the uploaded/URL pic.
+                              placeholder={
+                                avatarMode === 'frame'
+                                  ? `Paste transparent outer frame HTML/CSS here. Keep the center transparent so users' profile pictures shine through!
 
-Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`}
+Click "Gold Spin Border", "Neon Pulse Frame", or "VIP Corner Brackets" above!`
+                                  : `Paste HTML + CSS here. Use {{IMAGE}} inside <img src="{{IMAGE}}" /> to insert the uploaded/URL pic.
+
+Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`
+                              }
                               className="w-full px-3.5 py-2.5 rounded-lg bg-[#07090D] border border-white/12 text-[11px] leading-relaxed font-mono text-emerald-200 placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B] resize-y"
                             />
                             <p className="text-[10px] text-[#6B7280]">
@@ -2309,7 +2565,7 @@ Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`}
                             disabled={avatarSaving || avatarUploading}
                             className="ml-auto px-5 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] disabled:opacity-50"
                           >
-                            {avatarSaving ? 'Publishing...' : avatarMode === 'html' ? 'Publish Animated Pic' : 'Publish Pic'}
+                            {avatarSaving ? 'Publishing...' : avatarMode === 'frame' ? 'Publish Outer Frame' : avatarMode === 'html' ? 'Publish Animated Pic' : 'Publish Pic'}
                           </button>
                         </div>
                       </div>
@@ -2337,20 +2593,26 @@ Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`}
                             className="relative rounded-2xl bg-[#12151C] border border-white/8 p-4 flex items-center gap-4"
                           >
                             <AvatarDisplay
-                              src={avatar.imageUrl}
-                              html={avatar.customHtml}
-                              name={avatar.label}
+                              src={avatar.kind === 'frame' ? '' : avatar.imageUrl}
+                              html={avatar.kind === 'frame' ? '' : avatar.customHtml}
+                              frameHtml={avatar.kind === 'frame' ? avatar.customHtml : ''}
+                              name={avatar.kind === 'frame' ? 'VIP' : avatar.label}
+                              color={avatar.kind === 'frame' ? '#2A3140' : '#CFA35B'}
                               className="w-16 h-16 ring-1 ring-white/10"
                               roundedClass="rounded-xl"
                             />
                             <div className="min-w-0 flex-1">
                               <h3 className="font-display text-sm font-semibold text-[#F2F4F7] flex items-center gap-1.5 min-w-0">
                                 <span className="truncate">{avatar.label}</span>
-                                {avatar.customHtml && (
+                                {avatar.kind === 'frame' ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[9px] font-semibold uppercase shrink-0">
+                                    Frame
+                                  </span>
+                                ) : avatar.customHtml ? (
                                   <span className="px-1.5 py-0.5 rounded bg-[#CFA35B]/15 text-[#CFA35B] text-[9px] font-semibold uppercase shrink-0">
                                     HTML FX
                                   </span>
-                                )}
+                                ) : null}
                               </h3>
                               <div className="text-[11px] text-[#CFA35B] mt-0.5 tabular-nums">
                                 Reach: {summarizeAvatarReach(avatar, data.users.length)}
@@ -2453,7 +2715,13 @@ Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`}
                                                     : 'text-[#CFA35B] hover:underline'
                                                 }`}
                                               >
-                                                {isCurrent ? 'Active pic ✓' : 'Set as their pic'}
+                                                {avatar.kind === 'frame'
+                                                  ? (user.avatarFrameHtml || '') === (avatar.customHtml || '')
+                                                    ? 'Active frame ✓'
+                                                    : 'Set as their frame'
+                                                  : isCurrent
+                                                    ? 'Active pic ✓'
+                                                    : 'Set as their pic'}
                                               </button>
                                             </div>
                                           </div>
@@ -2501,9 +2769,450 @@ Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`}
                 </div>
               )}
 
-              {/* SIGNUP REQUESTS TAB */}
+              {/* NOTIFICATIONS TAB */}
+              {tab === 'notifications' && (
+                <div className="space-y-6">
+                  <form
+                    onSubmit={handleSaveNotification}
+                    className="rounded-xl bg-[#12151C] border border-white/8 p-5 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="font-display text-base font-semibold text-[#F2F4F7]">
+                          {editingNotifId ? 'Edit Notification' : 'Send Notification'}
+                        </h2>
+                        <p className="text-xs text-[#9CA3AF] mt-0.5">
+                          Send to all users or toggle specific members. HTML is supported and safely sandboxed.
+                        </p>
+                      </div>
+                      {editingNotifId && (
+                        <button
+                          type="button"
+                          onClick={resetNotifForm}
+                          className="text-xs text-[#9CA3AF] hover:text-[#F2F4F7]"
+                        >
+                          Cancel Edit
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      <div className="sm:col-span-2">
+                        <label className="block text-xs font-medium text-[#CBD2DC] mb-1">Title</label>
+                        <input
+                          type="text"
+                          required
+                          maxLength={120}
+                          value={notifTitle}
+                          onChange={(e) => setNotifTitle(e.target.value)}
+                          placeholder="e.g. New Update Live!"
+                          className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-xs text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                          <label className="text-xs font-medium text-[#CBD2DC]">Message</label>
+                          <div className="inline-flex items-center gap-1 p-0.5 rounded-md bg-[#0B0D11] border border-white/10">
+                            <button
+                              type="button"
+                              onClick={() => setNotifUseHtml(false)}
+                              className={`px-2.5 py-1 rounded text-[11px] font-medium ${
+                                !notifUseHtml ? 'bg-[#1D2432] text-[#F2F4F7]' : 'text-[#9CA3AF]'
+                              }`}
+                            >
+                              Plain Text
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setNotifUseHtml(true)}
+                              className={`px-2.5 py-1 rounded text-[11px] font-medium ${
+                                notifUseHtml ? 'bg-[#1D2432] text-[#F2F4F7]' : 'text-[#9CA3AF]'
+                              }`}
+                            >
+                              HTML
+                            </button>
+                          </div>
+                        </div>
+
+                        <textarea
+                          rows={2}
+                          maxLength={1500}
+                          value={notifMessage}
+                          onChange={(e) => setNotifMessage(e.target.value)}
+                          placeholder="Write your message..."
+                          className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-xs text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B] resize-y"
+                        />
+
+                        {notifUseHtml && (
+                          <div className="mt-2.5 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] text-[#9CA3AF]">HTML Body (optional)</span>
+                              <div className="flex flex-wrap gap-1.5">
+                                {NOTIFICATION_HTML_EXAMPLES.map((ex) => (
+                                  <button
+                                    key={ex.name}
+                                    type="button"
+                                    onClick={() => setNotifHtml(ex.html)}
+                                    className="px-2 py-0.5 rounded bg-[#0B0D11] border border-white/10 hover:border-[#CFA35B]/60 text-[10px] text-[#CFA35B]"
+                                  >
+                                    {ex.name}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <textarea
+                              rows={4}
+                              value={notifHtml}
+                              onChange={(e) => setNotifHtml(e.target.value)}
+                              spellCheck={false}
+                              placeholder="<div style='color:#FDE68A'>Custom HTML notification...</div>"
+                              className="w-full px-3.5 py-2 rounded-lg bg-[#07090D] border border-white/12 text-[11px] font-mono text-emerald-200 focus:outline-none focus:border-[#CFA35B]"
+                            />
+                            {notifHtml.trim() && (
+                              <div className="p-2 rounded-lg bg-[#0B0D11] border border-white/8">
+                                <div className="text-[10px] text-[#6B7280] mb-1">Live Preview</div>
+                                <SafeHtmlBox html={notifHtml} title="Notification preview" className="min-h-[64px]" />
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Target Mode Toggle */}
+                    <div className="space-y-3 pt-2 border-t border-white/8">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setNotifTargetMode('all')}
+                          className={`px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors ${
+                            notifTargetMode === 'all'
+                              ? 'bg-[#CFA35B]/20 border-[#CFA35B] text-[#FDE68A]'
+                              : 'bg-[#0B0D11] border-white/10 text-[#9CA3AF]'
+                          }`}
+                        >
+                          Send to All Users
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNotifTargetMode('only_selected')}
+                          className={`px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors ${
+                            notifTargetMode === 'only_selected'
+                              ? 'bg-[#CFA35B]/20 border-[#CFA35B] text-[#FDE68A]'
+                              : 'bg-[#0B0D11] border-white/10 text-[#9CA3AF]'
+                          }`}
+                        >
+                          Specific Users ({notifTargetIds.length})
+                        </button>
+                      </div>
+
+                      {notifTargetMode === 'only_selected' && (
+                        <div className="rounded-xl bg-[#0B0D11] border border-white/8 divide-y divide-white/6 max-h-52 overflow-y-auto">
+                          {data.users.map((u) => {
+                            const checked = notifTargetIds.includes(u.id);
+                            return (
+                              <div key={u.id} className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <AvatarDisplay
+                                    src={u.avatarUrl}
+                                    html={u.avatarHtml}
+                                    frameHtml={u.avatarFrameHtml}
+                                    name={u.name}
+                                    color={u.avatarColor}
+                                    className="w-6 h-6"
+                                    textClassName="text-[10px]"
+                                    roundedClass="rounded-md"
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-medium text-[#F2F4F7] truncate">{u.name}</div>
+                                    <div className="text-[10px] text-[#6B7280] truncate">@{u.username}</div>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={checked}
+                                  onClick={() =>
+                                    setNotifTargetIds((prev) =>
+                                      checked ? prev.filter((id) => id !== u.id) : [...prev, u.id]
+                                    )
+                                  }
+                                  className={`w-10 h-5 rounded-full transition-colors p-0.5 shrink-0 ${
+                                    checked ? 'bg-[#CFA35B]' : 'bg-[#2A3140]'
+                                  }`}
+                                >
+                                  <div
+                                    className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                                      checked ? 'translate-x-5' : 'translate-x-0'
+                                    }`}
+                                  />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={notifSaving}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] disabled:opacity-50"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        {notifSaving ? 'Saving...' : editingNotifId ? 'Update Notification' : 'Send Notification'}
+                      </button>
+                    </div>
+                  </form>
+
+                  {/* Notifications History */}
+                  <div className="space-y-3">
+                    {(!data.notifications || data.notifications.length === 0) ? (
+                      <div className="rounded-xl bg-[#12151C] border border-white/8 p-10 text-center">
+                        <Bell className="w-7 h-7 text-[#4B5563] mx-auto mb-2" />
+                        <div className="text-sm font-medium text-[#CBD2DC]">No notifications sent yet</div>
+                      </div>
+                    ) : (
+                      data.notifications.map((n) => (
+                        <div key={n.id} className="rounded-xl bg-[#12151C] border border-white/8 p-4 space-y-2.5">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {n.linkedRequestId && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#CFA35B]/20 text-[#CFA35B] text-[9px] font-semibold uppercase">
+                                    Request Reply
+                                  </span>
+                                )}
+                                <h3 className="text-sm font-semibold text-[#F2F4F7] break-words">{n.title}</h3>
+                              </div>
+                              <div className="text-[11px] text-[#9CA3AF] tabular-nums">
+                                {n.targetMode === 'all'
+                                  ? 'Target: All users'
+                                  : n.targetUsername
+                                    ? `Target: @${n.targetUsername}`
+                                    : `Target: ${n.targetUserIds.length} user(s)`}
+                                {' · '}
+                                {n.readByUserIds?.length || 0} read
+                                {' · '}
+                                {formatRelativeDate(n.createdAt)}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => startEditNotif(n)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0B0D11] border border-white/10 text-[11px] text-[#E5E7EB] hover:border-[#CFA35B]/50"
+                              >
+                                <Edit3 className="w-3 h-3" />
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteNotif(n)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0B0D11] border border-red-500/20 text-[11px] text-red-300 hover:bg-red-500/10"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                          {n.message && (
+                            <p className="text-xs text-[#CBD2DC] whitespace-pre-line break-words">{n.message}</p>
+                          )}
+                          {n.html && (
+                            <SafeHtmlBox html={n.html} title={n.title} className="min-h-[68px]" />
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* REQUESTS TAB (Member Requests + VIP Signups) */}
               {tab === 'requests' && (
                 <div className="space-y-4">
+                  <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#12151C] border border-white/8">
+                    <button
+                      type="button"
+                      onClick={() => setRequestsSubTab('member')}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+                        requestsSubTab === 'member'
+                          ? 'bg-[#202634] text-[#F2F4F7]'
+                          : 'text-[#9CA3AF] hover:text-[#F2F4F7]'
+                      }`}
+                    >
+                      Member Requests ({data.userRequests?.length || 0})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRequestsSubTab('signup')}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+                        requestsSubTab === 'signup'
+                          ? 'bg-[#202634] text-[#F2F4F7]'
+                          : 'text-[#9CA3AF] hover:text-[#F2F4F7]'
+                      }`}
+                    >
+                      VIP Signups ({data.signupRequests.length})
+                    </button>
+                  </div>
+
+                  {requestsSubTab === 'member' ? (
+                    <div className="space-y-3">
+                      {(!data.userRequests || data.userRequests.length === 0) ? (
+                        <div className="rounded-xl bg-[#12151C] border border-white/8 p-12 text-center">
+                          <MessageSquarePlus className="w-8 h-8 text-[#6B7280] mx-auto mb-3" />
+                          <h3 className="text-base font-semibold text-[#F2F4F7] mb-1">No member requests yet</h3>
+                          <p className="text-sm text-[#9CA3AF]">
+                            Requests sent from a member’s Menu → Request appear here so you can reply directly.
+                          </p>
+                        </div>
+                      ) : (
+                        data.userRequests.map((item) => {
+                          const isReplying = replyingReqId === item.id;
+                          return (
+                            <div key={item.id} className="rounded-xl bg-[#12151C] border border-white/8 p-4 sm:p-5 space-y-3">
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="space-y-1 min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="px-2 py-0.5 rounded bg-[#CFA35B]/20 text-[#CFA35B] text-[10px] font-semibold uppercase">
+                                      {item.category.replace('_', ' ')}
+                                    </span>
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                                        item.status === 'replied'
+                                          ? 'bg-emerald-500/15 text-emerald-300'
+                                          : 'bg-amber-500/15 text-amber-200'
+                                      }`}
+                                    >
+                                      {item.status === 'replied' ? 'Replied' : 'Pending'}
+                                    </span>
+                                  </div>
+                                  <div className="text-sm font-semibold text-[#F2F4F7] flex flex-wrap items-center gap-1.5">
+                                    <span>{item.userName}</span>
+                                    <VerifiedBadge className="w-3.5 h-3.5" />
+                                    <span className="text-xs font-mono text-[#CFA35B]">@{item.username}</span>
+                                    <span className="text-[11px] font-normal text-[#6B7280]">
+                                      · {formatRelativeDate(item.createdAt)}
+                                    </span>
+                                  </div>
+                                  {item.title && (
+                                    <div className="text-xs font-semibold text-[#E5E7EB]">{item.title}</div>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (isReplying) {
+                                        setReplyingReqId(null);
+                                      } else {
+                                        setReplyingReqId(item.id);
+                                        setReplyText(item.adminReply || '');
+                                        setReplyHtml(item.adminReplyHtml || '');
+                                        setReplyUseHtml(Boolean(item.adminReplyHtml));
+                                      }
+                                    }}
+                                    className="px-3 py-1.5 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-[11px] font-semibold hover:bg-[#DFB772]"
+                                  >
+                                    {isReplying ? 'Cancel' : item.status === 'replied' ? 'Edit Reply' : 'Reply'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label="Delete request"
+                                    onClick={() => setConfirmDeleteMemberReq(item)}
+                                    className="p-1.5 rounded-lg text-[#6B7280] hover:text-red-300 hover:bg-red-500/10"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <p className="text-xs text-[#CBD2DC] leading-relaxed whitespace-pre-line break-words">
+                                {item.description}
+                              </p>
+
+                              {!isReplying && (item.adminReply || item.adminReplyHtml) && (
+                                <div className="rounded-lg bg-[#0B0D11] border border-emerald-500/20 p-3 space-y-1.5">
+                                  <div className="text-[10px] font-semibold text-emerald-300">
+                                    Your reply (notified @{item.username})
+                                  </div>
+                                  {item.adminReply && (
+                                    <p className="text-xs text-[#E5E7EB] whitespace-pre-line break-words">{item.adminReply}</p>
+                                  )}
+                                  {item.adminReplyHtml && (
+                                    <SafeHtmlBox html={item.adminReplyHtml} title="Reply preview" className="min-h-[60px]" />
+                                  )}
+                                </div>
+                              )}
+
+                              {isReplying && (
+                                <div className="rounded-lg bg-[#0B0D11] border border-[#CFA35B]/30 p-3.5 space-y-2.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-medium text-[#FDE68A]">
+                                      Reply to @{item.username} (also sends notification)
+                                    </span>
+                                    <div className="inline-flex items-center gap-1 p-0.5 rounded bg-[#12151C] border border-white/10">
+                                      <button
+                                        type="button"
+                                        onClick={() => setReplyUseHtml(false)}
+                                        className={`px-2 py-0.5 rounded text-[10px] ${!replyUseHtml ? 'bg-[#1D2432] text-[#F2F4F7]' : 'text-[#9CA3AF]'}`}
+                                      >
+                                        Text
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setReplyUseHtml(true)}
+                                        className={`px-2 py-0.5 rounded text-[10px] ${replyUseHtml ? 'bg-[#1D2432] text-[#F2F4F7]' : 'text-[#9CA3AF]'}`}
+                                      >
+                                        HTML
+                                      </button>
+                                    </div>
+                                  </div>
+                                  <textarea
+                                    rows={2}
+                                    value={replyText}
+                                    onChange={(e) => setReplyText(e.target.value)}
+                                    placeholder={`Write reply to @${item.username}...`}
+                                    className="w-full px-3 py-2 rounded-lg bg-[#12151C] border border-white/10 text-xs text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
+                                  />
+                                  {replyUseHtml && (
+                                    <div className="space-y-2">
+                                      <textarea
+                                        rows={4}
+                                        value={replyHtml}
+                                        onChange={(e) => setReplyHtml(e.target.value)}
+                                        spellCheck={false}
+                                        placeholder="Optional HTML reply (e.g. <div><b>Done!</b> Added in Files.</div>)"
+                                        className="w-full px-3 py-2 rounded-lg bg-[#07090D] border border-white/12 text-[11px] font-mono text-emerald-200 focus:outline-none focus:border-[#CFA35B]"
+                                      />
+                                      {replyHtml.trim() && (
+                                        <SafeHtmlBox html={replyHtml} title="Reply live preview" className="min-h-[60px]" />
+                                      )}
+                                    </div>
+                                  )}
+                                  <div className="flex justify-end">
+                                    <button
+                                      type="button"
+                                      disabled={replyBusy}
+                                      onClick={() => void handleReplyMemberRequest(item)}
+                                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] disabled:opacity-50"
+                                    >
+                                      <Send className="w-3.5 h-3.5" />
+                                      {replyBusy ? 'Sending...' : 'Send Reply & Notify'}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  ) : (
+                    <>
                   {data.signupRequests.length === 0 ? (
                     <div className="rounded-xl bg-[#12151C] border border-white/8 p-12 text-center">
                       <UserCheck className="w-8 h-8 text-[#6B7280] mx-auto mb-3" />
@@ -2570,6 +3279,8 @@ Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`}
                         </div>
                       ))}
                     </div>
+                  )}
+                    </>
                   )}
                 </div>
               )}
@@ -3298,6 +4009,80 @@ Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`}
                   : confirmDeleteLogId === 'ALL'
                     ? 'Clear All'
                     : 'Delete Entry'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Delete Notification Modal */}
+      {confirmDeleteNotif && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          role="alertdialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setConfirmDeleteNotif(null);
+          }}
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-[#161B25] border border-white/15 p-5 shadow-2xl space-y-4">
+            <div className="space-y-1.5">
+              <h3 className="font-display text-base font-semibold text-[#F2F4F7]">Delete Notification?</h3>
+              <p className="text-xs text-[#9CA3AF]">
+                Permanently remove <strong className="text-[#F2F4F7]">“{confirmDeleteNotif.title}”</strong> for all users?
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteNotif(null)}
+                className="px-4 py-2 rounded-lg bg-[#0B0D11] border border-white/12 text-xs font-medium text-[#E5E7EB]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDeleteNotif()}
+                className="px-4 py-2 rounded-lg bg-red-500/90 hover:bg-red-500 text-white text-xs font-semibold"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Delete Member Request Modal */}
+      {confirmDeleteMemberReq && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          role="alertdialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setConfirmDeleteMemberReq(null);
+          }}
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-[#161B25] border border-white/15 p-5 shadow-2xl space-y-4">
+            <div className="space-y-1.5">
+              <h3 className="font-display text-base font-semibold text-[#F2F4F7]">Delete Request?</h3>
+              <p className="text-xs text-[#9CA3AF]">
+                Remove the request from <strong className="text-[#F2F4F7]">@{confirmDeleteMemberReq.username}</strong>?
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteMemberReq(null)}
+                className="px-4 py-2 rounded-lg bg-[#0B0D11] border border-white/12 text-xs font-medium text-[#E5E7EB]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDeleteMemberReq()}
+                className="px-4 py-2 rounded-lg bg-red-500/90 hover:bg-red-500 text-white text-xs font-semibold"
+              >
+                Delete
               </button>
             </div>
           </div>

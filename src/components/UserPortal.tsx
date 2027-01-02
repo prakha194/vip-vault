@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
+  Bell,
   Check,
   Download,
   Eye,
@@ -9,8 +10,10 @@ import {
   KeyRound,
   LogOut,
   Menu,
+  MessageSquarePlus,
   Play,
   Search,
+  Send,
   Settings,
   ShieldCheck,
   Smile,
@@ -26,9 +29,17 @@ import {
   sendTelemetryEvent,
 } from '../lib/telemetry';
 import type { ClientDeviceContext } from '../lib/telemetry';
-import type { MediaDownloadLink, PublicVaultConfig, SessionInfo, VaultFile } from '../types';
+import type {
+  MediaDownloadLink,
+  NotificationItem,
+  PublicVaultConfig,
+  SessionInfo,
+  UserRequestCategory,
+  UserRequestItem,
+  VaultFile,
+} from '../types';
 import { AppIcon } from './AppIcon';
-import { AvatarDisplay } from './AvatarDisplay';
+import { AvatarDisplay, SafeHtmlBox } from './AvatarDisplay';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
 import { VerifiedBadge } from './VerifiedBadge';
 
@@ -54,6 +65,23 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
 
   const [profileOpen, setProfileOpen] = useState(false);
   const [profileTab, setProfileTab] = useState<'profile' | 'password'>('profile');
+
+  // Notifications state
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notifLoading, setNotifLoading] = useState(false);
+
+  // User Request modal state
+  const [requestOpen, setRequestOpen] = useState(false);
+  const [reqCategory, setReqCategory] = useState<UserRequestCategory>('apk');
+  const [reqTitle, setReqTitle] = useState('');
+  const [reqDesc, setReqDesc] = useState('');
+  const [reqSending, setReqSending] = useState(false);
+  const [reqMsg, setReqMsg] = useState('');
+  const [reqErr, setReqErr] = useState('');
+  const [myRequests, setMyRequests] = useState<UserRequestItem[]>([]);
+  const [myReqLoading, setMyReqLoading] = useState(false);
 
   // Weekly "Still remember password? 😁" check-in state
   const [showCheckIn, setShowCheckIn] = useState(session.reminderDue);
@@ -182,6 +210,91 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!isVipUser) return;
+    let active = true;
+    const loadNotifs = () => {
+      api
+        .getNotifications()
+        .then((res) => {
+          if (!active) return;
+          setNotifications(res.notifications);
+          setUnreadCount(res.unreadCount);
+        })
+        .catch(() => {
+          // Non-blocking
+        });
+    };
+    loadNotifs();
+    const timer = window.setInterval(loadNotifs, 45_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isVipUser]);
+
+  async function openNotificationsModal() {
+    setNotifOpen(true);
+    setMenuOpen(false);
+    setNotifLoading(true);
+    try {
+      const res = await api.getNotifications();
+      setNotifications(res.notifications);
+      setUnreadCount(res.unreadCount);
+      if (isVipUser && res.unreadCount > 0) {
+        await api.markNotificationsRead();
+        setUnreadCount(0);
+        setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+      }
+    } catch {
+      // ignore
+    } finally {
+      setNotifLoading(false);
+    }
+  }
+
+  async function openRequestModal() {
+    setMenuOpen(false);
+    setRequestOpen(true);
+    setReqMsg('');
+    setReqErr('');
+    setMyReqLoading(true);
+    try {
+      const res = await api.getMyUserRequests();
+      setMyRequests(res.requests);
+    } catch {
+      // ignore
+    } finally {
+      setMyReqLoading(false);
+    }
+  }
+
+  async function handleSubmitRequest(e: FormEvent) {
+    e.preventDefault();
+    setReqErr('');
+    setReqMsg('');
+    if (reqDesc.trim().length < 3) {
+      setReqErr('Please write a short description of your request.');
+      return;
+    }
+    setReqSending(true);
+    try {
+      const res = await api.submitUserRequest({
+        category: reqCategory,
+        title: reqTitle.trim(),
+        description: reqDesc.trim(),
+      });
+      setMyRequests((prev) => [res.request, ...prev]);
+      setReqTitle('');
+      setReqDesc('');
+      setReqMsg('Request sent! You will get a notification when admin replies.');
+    } catch (err) {
+      setReqErr(err instanceof Error ? err.message : 'Could not send request.');
+    } finally {
+      setReqSending(false);
+    }
+  }
 
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
@@ -371,6 +484,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
             <AvatarDisplay
               src={session.avatarUrl}
               html={session.avatarHtml}
+              frameHtml={session.avatarFrameHtml}
               name={session.name}
               color={session.avatarColor || '#CFA35B'}
               className="w-9 h-9"
@@ -388,18 +502,37 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
             </div>
           </button>
 
-          {/* Top-Right: Menu Bar */}
-          <div className="relative shrink-0" ref={menuRef}>
+          {/* Top-Right: Notification Bell + Menu Bar */}
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setMenuOpen((v) => !v)}
-              aria-expanded={menuOpen}
-              aria-label="Open menu"
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#12151C] border border-white/10 text-xs font-medium text-[#E5E7EB] hover:border-white/20 hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0"
+              onClick={() => void openNotificationsModal()}
+              aria-label={unreadCount > 0 ? `${unreadCount} unread notifications` : 'Notifications'}
+              className={`relative inline-flex items-center justify-center w-9 h-9 rounded-lg border transition-colors shrink-0 ${
+                unreadCount > 0
+                  ? 'bg-[#FDE68A]/18 border-[#FDE68A]/50 text-[#FDE68A] hover:bg-[#FDE68A]/25'
+                  : 'bg-[#12151C] border-white/10 text-[#CBD2DC] hover:border-white/20 hover:text-[#F2F4F7]'
+              }`}
             >
-              <Menu className="w-4 h-4 text-[#CFA35B]" />
-              <span>Menu</span>
+              <Bell className="w-4 h-4" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#FDE047] text-[#0B0D11] text-[10px] font-bold flex items-center justify-center tabular-nums shadow-md">
+                  {unreadCount > 9 ? '9+' : unreadCount}
+                </span>
+              )}
             </button>
+
+            <div className="relative shrink-0" ref={menuRef}>
+              <button
+                type="button"
+                onClick={() => setMenuOpen((v) => !v)}
+                aria-expanded={menuOpen}
+                aria-label="Open menu"
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#12151C] border border-white/10 text-xs font-medium text-[#E5E7EB] hover:border-white/20 hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0"
+              >
+                <Menu className="w-4 h-4 text-[#CFA35B]" />
+                <span>Menu</span>
+              </button>
 
             {menuOpen && (
               <div className="absolute right-0 mt-2 w-60 rounded-xl bg-[#141821] border border-white/12 shadow-2xl py-2 z-40">
@@ -442,6 +575,16 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                   <Smile className="w-3.5 h-3.5 text-[#CFA35B]" />
                   Password Check-in
                 </button>
+                {isVipUser && (
+                  <button
+                    type="button"
+                    onClick={() => void openRequestModal()}
+                    className="w-full px-4 py-2.5 text-left text-xs font-medium text-[#E5E7EB] hover:bg-white/6 flex items-center gap-2.5 transition-colors"
+                  >
+                    <MessageSquarePlus className="w-3.5 h-3.5 text-[#CFA35B]" />
+                    Request
+                  </button>
+                )}
                 <div className="my-1 border-t border-white/8" />
                 <button
                   type="button"
@@ -456,6 +599,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                 </button>
               </div>
             )}
+            </div>
           </div>
         </div>
       </header>
@@ -1207,6 +1351,238 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                     </div>
                   );
                 })()}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Notifications Modal */}
+      {notifOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setNotifOpen(false);
+          }}
+        >
+          <div className="w-full max-w-lg max-h-[85vh] overflow-y-auto rounded-2xl bg-[#12151C] border border-white/12 shadow-2xl">
+            <div className="sticky top-0 z-10 bg-[#12151C]/95 backdrop-blur-md px-5 py-4 border-b border-white/8 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Bell className="w-4 h-4 text-[#FDE68A]" />
+                <h2 className="font-display text-base font-semibold text-[#F2F4F7]">Notifications</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNotifOpen(false)}
+                aria-label="Close notifications"
+                className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3">
+              {notifLoading ? (
+                <div className="py-8 text-center text-xs text-[#9CA3AF]">Loading notifications...</div>
+              ) : notifications.length === 0 ? (
+                <div className="py-10 text-center space-y-1.5">
+                  <Bell className="w-7 h-7 text-[#4B5563] mx-auto" />
+                  <div className="text-sm font-medium text-[#CBD2DC]">No notifications yet</div>
+                  <p className="text-xs text-[#6B7280]">Replies from admin and vault announcements appear here.</p>
+                </div>
+              ) : (
+                notifications.map((n) => (
+                  <div
+                    key={n.id}
+                    className="rounded-xl bg-[#0B0D11] border border-white/10 p-4 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {n.linkedRequestId && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#CFA35B]/20 text-[#CFA35B] text-[9px] font-semibold uppercase">
+                              Reply
+                            </span>
+                          )}
+                          <h3 className="text-xs font-semibold text-[#F2F4F7] break-words">{n.title}</h3>
+                        </div>
+                      </div>
+                      <span className="text-[10px] text-[#6B7280] whitespace-nowrap shrink-0 tabular-nums">
+                        {formatRelativeDate(n.createdAt)}
+                      </span>
+                    </div>
+                    {n.message && (
+                      <p className="text-xs text-[#CBD2DC] leading-relaxed whitespace-pre-line break-words">
+                        {n.message}
+                      </p>
+                    )}
+                    {n.html && (
+                      <SafeHtmlBox html={n.html} title={n.title} className="min-h-[76px]" />
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Member Request Modal */}
+      {requestOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setRequestOpen(false);
+          }}
+        >
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-[#12151C] border border-white/12 shadow-2xl">
+            <div className="sticky top-0 z-10 bg-[#12151C]/95 backdrop-blur-md px-5 py-4 border-b border-white/8 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <MessageSquarePlus className="w-4 h-4 text-[#CFA35B]" />
+                <h2 className="font-display text-base font-semibold text-[#F2F4F7]">Send Request</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRequestOpen(false)}
+                aria-label="Close request modal"
+                className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5">
+              <form onSubmit={handleSubmitRequest} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-[#CBD2DC] mb-2">
+                    What do you want to request?
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        ['apk', 'APK'],
+                        ['movie', 'Movie'],
+                        ['series', 'Series'],
+                        ['download_link', 'Download Link'],
+                        ['update', 'Update'],
+                        ['complaint', 'Complaint'],
+                        ['suggestion', 'Suggestion'],
+                      ] as [UserRequestCategory, string][]
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setReqCategory(id)}
+                        className={`px-3 py-2 rounded-lg border text-xs font-medium transition-colors ${
+                          reqCategory === id
+                            ? 'bg-[#CFA35B]/20 border-[#CFA35B] text-[#FDE68A]'
+                            : 'bg-[#0B0D11] border-white/10 text-[#CBD2DC] hover:border-white/25'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
+                    Title / Name <span className="text-[#6B7280]">(optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={100}
+                    value={reqTitle}
+                    onChange={(e) => setReqTitle(e.target.value)}
+                    placeholder="e.g. App name, movie title, or topic"
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-xs text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
+                    Description
+                  </label>
+                  <textarea
+                    rows={3}
+                    required
+                    minLength={3}
+                    maxLength={1200}
+                    value={reqDesc}
+                    onChange={(e) => setReqDesc(e.target.value)}
+                    placeholder="Write details so admin can help you quickly..."
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-xs text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B] resize-y"
+                  />
+                </div>
+
+                {reqErr && (
+                  <div className="px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-200">
+                    {reqErr}
+                  </div>
+                )}
+                {reqMsg && (
+                  <div className="px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200">
+                    {reqMsg}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={reqSending}
+                  className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {reqSending ? 'Sending...' : 'Send Request'}
+                </button>
+              </form>
+
+              {/* My Past Requests & Admin Replies */}
+              <div className="pt-4 border-t border-white/8 space-y-2.5">
+                <div className="text-xs font-semibold text-[#F2F4F7]">My Requests</div>
+                {myReqLoading ? (
+                  <div className="text-[11px] text-[#6B7280]">Loading...</div>
+                ) : myRequests.length === 0 ? (
+                  <div className="text-[11px] text-[#6B7280]">You haven’t sent any requests yet.</div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {myRequests.map((r) => (
+                      <div key={r.id} className="rounded-xl bg-[#0B0D11] border border-white/8 p-3.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="px-1.5 py-0.5 rounded bg-white/8 text-[#CFA35B] font-semibold uppercase text-[9px]">
+                              {r.category.replace('_', ' ')}
+                            </span>
+                            {r.title && <span className="font-medium text-[#F2F4F7] truncate">{r.title}</span>}
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-medium shrink-0 ${
+                              r.status === 'replied'
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-amber-500/15 text-amber-200'
+                            }`}
+                          >
+                            {r.status === 'replied' ? 'Replied' : 'Pending'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#CBD2DC] whitespace-pre-line break-words">{r.description}</p>
+                        {(r.adminReply || r.adminReplyHtml) && (
+                          <div className="mt-2 pt-2 border-t border-white/8 space-y-1">
+                            <div className="text-[10px] font-semibold text-[#CFA35B]">Admin Reply</div>
+                            {r.adminReply && (
+                              <p className="text-xs text-[#E5E7EB] whitespace-pre-line break-words">{r.adminReply}</p>
+                            )}
+                            {r.adminReplyHtml && (
+                              <SafeHtmlBox html={r.adminReplyHtml} title="Admin reply" className="min-h-[60px]" />
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>

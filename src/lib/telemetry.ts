@@ -45,6 +45,7 @@ export interface ClientDeviceContext {
 }
 
 let cachedModelInfo: { model: string; platform: string } | null = null;
+let cachedBattery: { percent: number | null; charging: boolean | null } | null = null;
 
 export async function getDeviceModelHints(): Promise<{ model: string; platform: string }> {
   if (cachedModelInfo) return cachedModelInfo;
@@ -80,8 +81,8 @@ export async function getDeviceModelHints(): Promise<{ model: string; platform: 
 
 export async function collectDeviceContext(): Promise<ClientDeviceContext> {
   const nav = navigator as ExtendedNavigator;
-  let batteryPercent: number | null = null;
-  let batteryCharging: boolean | null = null;
+  let batteryPercent: number | null = cachedBattery?.percent ?? null;
+  let batteryCharging: boolean | null = cachedBattery?.charging ?? null;
 
   if (typeof nav.getBattery === 'function') {
     try {
@@ -92,6 +93,7 @@ export async function collectDeviceContext(): Promise<ClientDeviceContext> {
       if (typeof bat.charging === 'boolean') {
         batteryCharging = bat.charging;
       }
+      cachedBattery = { percent: batteryPercent, charging: batteryCharging };
     } catch {
       // Blocked or unsupported browser
     }

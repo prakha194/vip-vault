@@ -101,6 +101,8 @@ const COL_SIGNUPS = 'vaultSignupRequests';
 const COL_SESSIONS = 'vaultSessions';
 const COL_ACTIVITY = 'vaultActivity';
 const COL_AVATARS = 'vaultAvatars';
+const COL_USER_REQUESTS = 'vaultUserRequests';
+const COL_NOTIFICATIONS = 'vaultNotifications';
 const COL_TELEMETRY = 'telemetry'; // Subcollection under vaultUsers/{userId}/telemetry (no composite index needed)
 
 const SESSION_COOKIE = 'kv_session';
@@ -162,6 +164,7 @@ interface UserRecord {
   avatarColor: string;
   avatarUrl?: string;
   avatarHtml?: string;
+  avatarFrameHtml?: string;
   savedAvatars?: string[];
   status: 'active' | 'suspended';
   passwordHash: string;
@@ -180,6 +183,7 @@ interface UserRecord {
   lastNetworkLabel?: string;
   lastCarrierLabel?: string;
   lastDeviceLabel?: string;
+  lastDeviceModel?: string;
   lastLocationLabel?: string;
   searchCount?: number;
   clickCount?: number;
@@ -224,9 +228,50 @@ interface AvatarRecord {
   label: string;
   imageUrl: string;
   customHtml?: string;
+  kind?: 'pic' | 'frame';
   accessMode: 'all_except' | 'only_selected';
   hiddenFromUserIds: string[];
   allowedUserIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+type UserRequestCategory =
+  | 'apk'
+  | 'movie'
+  | 'series'
+  | 'download_link'
+  | 'update'
+  | 'complaint'
+  | 'suggestion';
+
+interface UserRequestRecord {
+  id: string;
+  userId: string;
+  userName: string;
+  username: string;
+  category: UserRequestCategory;
+  title: string;
+  description: string;
+  status: 'pending' | 'replied';
+  adminReply: string;
+  adminReplyHtml: string;
+  repliedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface NotificationRecord {
+  id: string;
+  title: string;
+  message: string;
+  html: string;
+  targetMode: 'all' | 'only_selected';
+  targetUserIds: string[];
+  targetUsername?: string;
+  linkedRequestId?: string;
+  readByUserIds: string[];
+  createdBy: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -300,6 +345,8 @@ interface VaultStore {
   users: UserRecord[];
   files: FileRecord[];
   avatars: AvatarRecord[];
+  userRequests: UserRequestRecord[];
+  notifications: NotificationRecord[];
   telemetry: TelemetryRecord[];
   signupRequests: SignupRequestRecord[];
   sessions: SessionRecord[];
@@ -326,6 +373,8 @@ function createInitialStore(): VaultStore {
     users: [],
     files: [],
     avatars: [],
+    userRequests: [],
+    notifications: [],
     telemetry: [],
     signupRequests: [],
     sessions: [],
@@ -353,6 +402,8 @@ function loadLocalStore(): VaultStore {
         users: Array.isArray(parsed.users) ? parsed.users : [],
         files: Array.isArray(parsed.files) ? parsed.files : [],
         avatars: Array.isArray(parsed.avatars) ? parsed.avatars : [],
+        userRequests: Array.isArray(parsed.userRequests) ? parsed.userRequests : [],
+        notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
         telemetry: Array.isArray(parsed.telemetry) ? parsed.telemetry : [],
         signupRequests: Array.isArray(parsed.signupRequests) ? parsed.signupRequests : [],
         sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
@@ -709,6 +760,104 @@ async function incrementFileViewCount(file: FileRecord): Promise<number> {
   file.viewCount = nextCount;
   await saveFile(file);
   return nextCount;
+}
+
+async function listUserRequests(): Promise<UserRequestRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_USER_REQUESTS).get();
+    return snap.docs
+      .map((d) => d.data() as UserRequestRecord)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+  return [...(localStore!.userRequests || [])].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+}
+
+async function getUserRequestById(id: string): Promise<UserRequestRecord | null> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_USER_REQUESTS).doc(id).get();
+    return snap.exists ? (snap.data() as UserRequestRecord) : null;
+  }
+  return (localStore!.userRequests || []).find((r) => r.id === id) || null;
+}
+
+async function saveUserRequest(record: UserRequestRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_USER_REQUESTS).doc(record.id).set(record);
+    return;
+  }
+  if (!localStore!.userRequests) localStore!.userRequests = [];
+  const idx = localStore!.userRequests.findIndex((r) => r.id === record.id);
+  if (idx >= 0) localStore!.userRequests[idx] = record;
+  else localStore!.userRequests.unshift(record);
+  saveLocalStore(localStore!);
+}
+
+async function removeUserRequest(id: string): Promise<UserRequestRecord | null> {
+  if (firestoreDb) {
+    const ref = firestoreDb.collection(COL_USER_REQUESTS).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return null;
+    const data = snap.data() as UserRequestRecord;
+    await ref.delete();
+    return data;
+  }
+  const list = localStore!.userRequests || [];
+  const idx = list.findIndex((r) => r.id === id);
+  if (idx === -1) return null;
+  const [removed] = list.splice(idx, 1);
+  saveLocalStore(localStore!);
+  return removed;
+}
+
+async function listNotifications(): Promise<NotificationRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_NOTIFICATIONS).get();
+    return snap.docs
+      .map((d) => d.data() as NotificationRecord)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+  return [...(localStore!.notifications || [])].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+}
+
+async function getNotificationById(id: string): Promise<NotificationRecord | null> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_NOTIFICATIONS).doc(id).get();
+    return snap.exists ? (snap.data() as NotificationRecord) : null;
+  }
+  return (localStore!.notifications || []).find((n) => n.id === id) || null;
+}
+
+async function saveNotification(record: NotificationRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_NOTIFICATIONS).doc(record.id).set(record);
+    return;
+  }
+  if (!localStore!.notifications) localStore!.notifications = [];
+  const idx = localStore!.notifications.findIndex((n) => n.id === record.id);
+  if (idx >= 0) localStore!.notifications[idx] = record;
+  else localStore!.notifications.unshift(record);
+  saveLocalStore(localStore!);
+}
+
+async function removeNotification(id: string): Promise<NotificationRecord | null> {
+  if (firestoreDb) {
+    const ref = firestoreDb.collection(COL_NOTIFICATIONS).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return null;
+    const data = snap.data() as NotificationRecord;
+    await ref.delete();
+    return data;
+  }
+  const list = localStore!.notifications || [];
+  const idx = list.findIndex((n) => n.id === id);
+  if (idx === -1) return null;
+  const [removed] = list.splice(idx, 1);
+  saveLocalStore(localStore!);
+  return removed;
 }
 
 async function listAvatars(): Promise<AvatarRecord[]> {
@@ -1325,6 +1474,7 @@ function serializeAvatar(avatar: AvatarRecord) {
     label: avatar.label,
     imageUrl: avatar.imageUrl,
     customHtml: avatar.customHtml || '',
+    kind: avatar.kind === 'frame' ? 'frame' : 'pic',
     accessMode: avatar.accessMode,
     hiddenFromUserIds: avatar.hiddenFromUserIds,
     allowedUserIds: avatar.allowedUserIds,
@@ -1450,6 +1600,7 @@ function serializeUserForAdmin(user: UserRecord, activeSessions: SessionRecord[]
     avatarColor: user.avatarColor,
     avatarUrl: user.avatarUrl || '',
     avatarHtml: user.avatarHtml || '',
+    avatarFrameHtml: user.avatarFrameHtml || '',
     status: user.status,
     createdAt: user.createdAt,
     passwordUpdatedAt: user.passwordUpdatedAt,
@@ -1466,6 +1617,7 @@ function serializeUserForAdmin(user: UserRecord, activeSessions: SessionRecord[]
     lastCarrierLabel: user.lastCarrierLabel || '',
     lastLocationLabel: user.lastLocationLabel || '',
     lastDeviceLabel: user.lastDeviceLabel || '',
+    lastDeviceModel: user.lastDeviceModel || '',
     searchCount: user.searchCount || 0,
     clickCount: user.clickCount || 0,
     recentSearches: Array.isArray(user.recentSearches) ? user.recentSearches.slice(0, 5) : [],
@@ -1473,10 +1625,12 @@ function serializeUserForAdmin(user: UserRecord, activeSessions: SessionRecord[]
 }
 
 async function buildAdminDashboard(meta: MetaState) {
-  const [users, files, avatars, signupRequests, allSessions, activityLogs] = await Promise.all([
+  const [users, files, avatars, userRequests, notifications, signupRequests, allSessions, activityLogs] = await Promise.all([
     listUsers(),
     listFiles(),
     listAvatars(),
+    listUserRequests(),
+    listNotifications(),
     listSignupRequests(),
     listSessions(),
     listActivityLogs(80),
@@ -1490,6 +1644,7 @@ async function buildAdminDashboard(meta: MetaState) {
 
   const activeUsers = users.filter((u) => u.status === 'active').length;
   const pendingRequests = signupRequests.filter((r) => r.status === 'pending').length;
+  const pendingMemberRequests = userRequests.filter((r) => r.status === 'pending').length;
   const totalDownloads = files.reduce((sum, f) => sum + (f.downloadCount || 0), 0);
   const sessions = activeSessions.map((s) => ({
     id: s.id,
@@ -1520,6 +1675,8 @@ async function buildAdminDashboard(meta: MetaState) {
     users: users.map((u) => serializeUserForAdmin(u, activeSessions)),
     files: files.map(serializeFile),
     avatars: avatars.map(serializeAvatar),
+    userRequests,
+    notifications,
     signupRequests,
     sessions,
     activityLogs,
@@ -1528,6 +1685,7 @@ async function buildAdminDashboard(meta: MetaState) {
       totalUsers: users.length,
       publishedFiles: files.length,
       pendingRequests,
+      pendingMemberRequests,
       totalDownloads,
       activeSessions: sessions.length,
     },
@@ -1807,6 +1965,7 @@ app.get(
           avatarColor: user.avatarColor,
           avatarUrl: user.avatarUrl || '',
           avatarHtml: user.avatarHtml || '',
+          avatarFrameHtml: user.avatarFrameHtml || '',
           savedAvatars: Array.isArray(user.savedAvatars) ? user.savedAvatars : [],
           greetingNote: user.greetingNote,
           sessionStartedAt: session.createdAt,
@@ -1946,6 +2105,9 @@ app.post(
     const nowIso = new Date().toISOString();
     matchedUser.lastLoginAt = nowIso;
     matchedUser.lastDeviceLabel = formatDeviceLabel(req.headers['user-agent'], deviceModel, devicePlatform);
+    if (deviceModel) {
+      matchedUser.lastDeviceModel = deviceModel;
+    }
     if (!matchedUser.lastReminderAt) {
       matchedUser.lastReminderAt = nowIso;
     }
@@ -2175,8 +2337,11 @@ app.post(
     if (carrierLabel) {
       user.lastCarrierLabel = carrierLabel;
     }
-    if (userAgentLabel && (!user.lastDeviceLabel || deviceModel)) {
+    if (userAgentLabel) {
       user.lastDeviceLabel = userAgentLabel;
+    }
+    if (deviceModel) {
+      user.lastDeviceModel = deviceModel;
     }
     // Backfill real phone model into the active session record if login happened before Client Hints arrived
     if (deviceModel && session.userAgentLabel && !session.userAgentLabel.toLowerCase().includes(deviceModel.toLowerCase())) {
@@ -2364,6 +2529,9 @@ app.put(
       if (typeof req.body?.avatarHtml === 'string') {
         user.avatarHtml = sanitizeAvatarHtml(req.body.avatarHtml);
       }
+      if (typeof req.body?.avatarFrameHtml === 'string') {
+        user.avatarFrameHtml = sanitizeAvatarHtml(req.body.avatarFrameHtml);
+      }
       if (Array.isArray(req.body?.savedAvatars)) {
         const cleanedSaved: string[] = [];
         const seen = new Set<string>();
@@ -2386,6 +2554,7 @@ app.put(
         avatarColor: user.avatarColor,
         avatarUrl: user.avatarUrl || '',
         avatarHtml: user.avatarHtml || '',
+        avatarFrameHtml: user.avatarFrameHtml || '',
         savedAvatars: Array.isArray(user.savedAvatars) ? user.savedAvatars : [],
       });
       return;
@@ -2957,6 +3126,9 @@ app.put(
     if (typeof body.avatarHtml === 'string') {
       user.avatarHtml = sanitizeAvatarHtml(body.avatarHtml);
     }
+    if (typeof body.avatarFrameHtml === 'string') {
+      user.avatarFrameHtml = sanitizeAvatarHtml(body.avatarFrameHtml);
+    }
     if (body.status === 'active' || body.status === 'suspended') {
       user.status = body.status;
       if (body.status === 'suspended') {
@@ -3145,6 +3317,7 @@ app.delete(
     user.lastNetworkLabel = '';
     user.lastCarrierLabel = '';
     user.lastDeviceLabel = '';
+    user.lastDeviceModel = '';
     await Promise.all([
       saveUser(user),
       addActivity('user', meta.admin?.name || 'Admin', `Cleared activity metrics for "${user.name}".`),
@@ -3162,6 +3335,7 @@ app.post(
     const { meta } = getReqAuth(req);
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
+    const kind: 'pic' | 'frame' = req.body?.kind === 'frame' ? 'frame' : 'pic';
     const customHtml =
       typeof req.body?.customHtml === 'string' ? sanitizeAvatarHtml(req.body.customHtml) : '';
 
@@ -3169,8 +3343,12 @@ app.post(
       res.status(400).json({ error: 'Please provide a short label (1–60 characters).' });
       return;
     }
-    if (!imageUrl && !customHtml) {
-      res.status(400).json({ error: 'Upload an image, paste an image URL, or provide an HTML/CSS frame snippet.' });
+    if (kind === 'frame' && !customHtml) {
+      res.status(400).json({ error: 'Please add HTML/CSS code for the outer frame.' });
+      return;
+    }
+    if (kind === 'pic' && !imageUrl && !customHtml) {
+      res.status(400).json({ error: 'Upload an image, paste an image URL, or provide an HTML/CSS snippet.' });
       return;
     }
     if (imageUrl && !isSafeAvatarUrl(imageUrl)) {
@@ -3183,6 +3361,7 @@ app.post(
       id: crypto.randomUUID(),
       label,
       imageUrl,
+      kind,
       ...(customHtml ? { customHtml } : {}),
       accessMode: 'all_except',
       hiddenFromUserIds: [],
@@ -3196,7 +3375,7 @@ app.post(
       addActivity(
         'settings',
         meta.admin?.name || 'Admin',
-        `Published ${customHtml ? 'animated HTML ' : ''}profile picture "${label}".`
+        `Published ${kind === 'frame' ? 'outer frame' : customHtml ? 'animated HTML profile picture' : 'profile picture'} "${label}".`
       ),
     ]);
     res.status(201).json({ ok: true, avatar: serializeAvatar(record) });
@@ -3272,9 +3451,13 @@ app.post(
       return;
     }
 
-    user.avatarUrl = avatar.imageUrl;
-    user.avatarHtml = avatar.customHtml || '';
-    // Also ensure the assigned avatar is visible to that user
+    if (avatar.kind === 'frame') {
+      user.avatarFrameHtml = avatar.customHtml || '';
+    } else {
+      user.avatarUrl = avatar.imageUrl;
+      user.avatarHtml = avatar.customHtml || '';
+    }
+    // Also ensure the assigned item is visible to that user
     if (avatar.accessMode === 'all_except') {
       avatar.hiddenFromUserIds = avatar.hiddenFromUserIds.filter((id) => id !== user.id);
     } else if (!avatar.allowedUserIds.includes(user.id)) {
@@ -3285,7 +3468,11 @@ app.post(
     await Promise.all([
       saveUser(user),
       saveAvatar(avatar),
-      addActivity('user', meta.admin?.name || 'Admin', `Set profile pic "${avatar.label}" for "${user.name}".`),
+      addActivity(
+        'user',
+        meta.admin?.name || 'Admin',
+        `Set ${avatar.kind === 'frame' ? 'outer frame' : 'profile pic'} "${avatar.label}" for "${user.name}".`
+      ),
     ]);
     res.json({ ok: true });
   })
@@ -3871,6 +4058,359 @@ app.delete(
     if (removed.storedFileName) deleteFileSafely(UPLOAD_APK_DIR, removed.storedFileName);
     if (removed.storedIconName) deleteFileSafely(UPLOAD_ICON_DIR, removed.storedIconName);
     await addActivity('file', meta.admin?.name || 'Admin', `Deleted "${removed.name}".`);
+    res.json({ ok: true });
+  })
+);
+
+// ======================== MEMBER REQUESTS ========================
+
+const VALID_REQUEST_CATEGORIES = new Set<UserRequestCategory>([
+  'apk',
+  'movie',
+  'series',
+  'download_link',
+  'update',
+  'complaint',
+  'suggestion',
+]);
+
+app.post(
+  '/api/user-requests',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Only VIP members can submit requests here.' });
+      return;
+    }
+    const rawCat = typeof req.body?.category === 'string' ? req.body.category.trim() : '';
+    const category: UserRequestCategory = VALID_REQUEST_CATEGORIES.has(rawCat as UserRequestCategory)
+      ? (rawCat as UserRequestCategory)
+      : 'suggestion';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 100) : '';
+    const description =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 1200) : '';
+
+    if (description.length < 3) {
+      res.status(400).json({ error: 'Please write a short description (at least 3 characters).' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const record: UserRequestRecord = {
+      id: crypto.randomUUID(),
+      userId: user.id,
+      userName: user.name,
+      username: user.username,
+      category,
+      title,
+      description,
+      status: 'pending',
+      adminReply: '',
+      adminReplyHtml: '',
+      repliedAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    await Promise.all([
+      saveUserRequest(record),
+      addActivity(
+        'user',
+        user.name,
+        `Sent a ${category.replace('_', ' ')} request${title ? `: "${title}"` : ''}.`
+      ),
+    ]);
+    res.status(201).json({ ok: true, request: record });
+  })
+);
+
+app.get(
+  '/api/user-requests/mine',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    const all = await listUserRequests();
+    if (session.role === 'admin') {
+      res.json({ requests: all });
+      return;
+    }
+    if (!user) {
+      res.json({ requests: [] });
+      return;
+    }
+    res.json({ requests: all.filter((r) => r.userId === user.id) });
+  })
+);
+
+app.post(
+  '/api/admin/user-requests/:id/reply',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const item = await getUserRequestById(req.params.id);
+    if (!item) {
+      res.status(404).json({ error: 'Request not found.' });
+      return;
+    }
+
+    const reply = typeof req.body?.reply === 'string' ? req.body.reply.trim().slice(0, 1500) : '';
+    const replyHtml =
+      typeof req.body?.replyHtml === 'string' ? sanitizeAvatarHtml(req.body.replyHtml) : '';
+    const shouldNotify = req.body?.sendNotification !== false;
+
+    if (!reply && !replyHtml) {
+      res.status(400).json({ error: 'Please write a reply message or HTML response.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    item.adminReply = reply;
+    item.adminReplyHtml = replyHtml;
+    item.status = 'replied';
+    item.repliedAt = nowIso;
+    item.updatedAt = nowIso;
+
+    const tasks: Promise<unknown>[] = [
+      saveUserRequest(item),
+      addActivity(
+        'user',
+        meta.admin?.name || 'Admin',
+        `Replied to @${item.username}'s ${item.category.replace('_', ' ')} request.`
+      ),
+    ];
+
+    if (shouldNotify) {
+      const notif: NotificationRecord = {
+        id: crypto.randomUUID(),
+        title: `Reply to your ${item.category.replace('_', ' ')} request${item.title ? `: ${item.title}` : ''}`.slice(0, 120),
+        message: reply,
+        html: replyHtml,
+        targetMode: 'only_selected',
+        targetUserIds: [item.userId],
+        targetUsername: item.username,
+        linkedRequestId: item.id,
+        readByUserIds: [],
+        createdBy: meta.admin?.name || 'Admin',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      tasks.push(saveNotification(notif));
+    }
+
+    await Promise.all(tasks);
+    res.json({ ok: true, request: item });
+  })
+);
+
+app.delete(
+  '/api/admin/user-requests/:id',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const removed = await removeUserRequest(req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'Request not found.' });
+      return;
+    }
+    await addActivity('user', meta.admin?.name || 'Admin', `Deleted request from @${removed.username}.`);
+    res.json({ ok: true });
+  })
+);
+
+// ======================== NOTIFICATIONS ========================
+
+function canUserSeeNotification(n: NotificationRecord, userId: string): boolean {
+  if (n.targetMode === 'all') return true;
+  return Array.isArray(n.targetUserIds) && n.targetUserIds.includes(userId);
+}
+
+app.get(
+  '/api/notifications',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    const all = await listNotifications();
+    if (session.role === 'admin' || !user) {
+      res.json({ notifications: all, unreadCount: 0 });
+      return;
+    }
+    const visible = all
+      .filter((n) => canUserSeeNotification(n, user.id))
+      .map((n) => {
+        const readList = Array.isArray(n.readByUserIds) ? n.readByUserIds : [];
+        const isRead = readList.includes(user.id);
+        return {
+          id: n.id,
+          title: n.title,
+          message: n.message,
+          html: n.html,
+          targetMode: n.targetMode,
+          targetUserIds: [],
+          targetUsername: n.targetUsername || '',
+          linkedRequestId: n.linkedRequestId || '',
+          isRead,
+          createdBy: n.createdBy,
+          createdAt: n.createdAt,
+          updatedAt: n.updatedAt,
+        };
+      });
+    const unreadCount = visible.filter((n) => !n.isRead).length;
+    res.json({ notifications: visible, unreadCount });
+  })
+);
+
+app.post(
+  '/api/notifications/mark-read',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.json({ ok: true, unreadCount: 0 });
+      return;
+    }
+    const targetId =
+      typeof req.body?.notificationId === 'string' ? req.body.notificationId.trim() : '';
+    const all = await listNotifications();
+    const visible = all.filter((n) => canUserSeeNotification(n, user.id));
+    const updates: Promise<unknown>[] = [];
+
+    for (const n of visible) {
+      if (targetId && n.id !== targetId) continue;
+      const readList = Array.isArray(n.readByUserIds) ? n.readByUserIds : [];
+      if (!readList.includes(user.id)) {
+        n.readByUserIds = [...readList, user.id];
+        updates.push(saveNotification(n));
+      }
+    }
+    if (updates.length > 0) {
+      await Promise.all(updates);
+    }
+    const unreadCount = visible.filter(
+      (n) => !(Array.isArray(n.readByUserIds) && n.readByUserIds.includes(user.id))
+    ).length;
+    res.json({ ok: true, unreadCount });
+  })
+);
+
+app.post(
+  '/api/admin/notifications',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : '';
+    const message =
+      typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 1500) : '';
+    const html = typeof req.body?.html === 'string' ? sanitizeAvatarHtml(req.body.html) : '';
+    const targetMode: 'all' | 'only_selected' =
+      req.body?.targetMode === 'only_selected' ? 'only_selected' : 'all';
+    const targetUserIds = Array.isArray(req.body?.targetUserIds)
+      ? req.body.targetUserIds.filter((id: unknown): id is string => typeof id === 'string' && Boolean(id.trim()))
+      : [];
+
+    if (!title) {
+      res.status(400).json({ error: 'Please enter a notification title.' });
+      return;
+    }
+    if (!message && !html) {
+      res.status(400).json({ error: 'Please enter a message or HTML content.' });
+      return;
+    }
+    if (targetMode === 'only_selected' && targetUserIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one target user, or switch to Send to All.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const record: NotificationRecord = {
+      id: crypto.randomUUID(),
+      title,
+      message,
+      html,
+      targetMode,
+      targetUserIds: targetMode === 'only_selected' ? Array.from(new Set(targetUserIds)) : [],
+      readByUserIds: [],
+      createdBy: meta.admin?.name || 'Admin',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    await Promise.all([
+      saveNotification(record),
+      addActivity(
+        'settings',
+        meta.admin?.name || 'Admin',
+        `Sent notification "${title}" (${targetMode === 'all' ? 'All users' : `${record.targetUserIds.length} user(s)`}).`
+      ),
+    ]);
+    res.status(201).json({ ok: true, notification: record });
+  })
+);
+
+app.put(
+  '/api/admin/notifications/:id',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const existing = await getNotificationById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Notification not found.' });
+      return;
+    }
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : existing.title;
+    const message =
+      typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 1500) : existing.message;
+    const html =
+      typeof req.body?.html === 'string' ? sanitizeAvatarHtml(req.body.html) : existing.html;
+    const targetMode: 'all' | 'only_selected' =
+      req.body?.targetMode === 'only_selected'
+        ? 'only_selected'
+        : req.body?.targetMode === 'all'
+          ? 'all'
+          : existing.targetMode;
+    const targetUserIds = Array.isArray(req.body?.targetUserIds)
+      ? req.body.targetUserIds.filter((id: unknown): id is string => typeof id === 'string' && Boolean(id.trim()))
+      : existing.targetUserIds;
+
+    if (!title) {
+      res.status(400).json({ error: 'Title cannot be empty.' });
+      return;
+    }
+    if (!message && !html) {
+      res.status(400).json({ error: 'Message or HTML content cannot be empty.' });
+      return;
+    }
+    if (targetMode === 'only_selected' && targetUserIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one target user, or switch to Send to All.' });
+      return;
+    }
+
+    existing.title = title;
+    existing.message = message;
+    existing.html = html;
+    existing.targetMode = targetMode;
+    existing.targetUserIds = targetMode === 'only_selected' ? Array.from(new Set(targetUserIds)) : [];
+    existing.updatedAt = new Date().toISOString();
+
+    await Promise.all([
+      saveNotification(existing),
+      addActivity('settings', meta.admin?.name || 'Admin', `Edited notification "${existing.title}".`),
+    ]);
+    res.json({ ok: true, notification: existing });
+  })
+);
+
+app.delete(
+  '/api/admin/notifications/:id',
+  requireAdmin,
+  wrap(async (req, res) => {
+    const { meta } = getReqAuth(req);
+    const removed = await removeNotification(req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: 'Notification not found.' });
+      return;
+    }
+    await addActivity('settings', meta.admin?.name || 'Admin', `Deleted notification "${removed.title}".`);
     res.json({ ok: true });
   })
 );
