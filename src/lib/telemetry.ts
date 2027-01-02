@@ -292,3 +292,37 @@ export function splitDeviceLabel(rawLabel?: string | null): { model: string; dev
 
   return { model: 'Unavailable', device: clean };
 }
+
+export function resolvePhoneBrand(model: string): string {
+  const m = model.trim().toUpperCase();
+  if (!m || m === 'UNAVAILABLE' || m === 'HIDDEN BY FIREFOX' || m === 'HIDDEN BY SAFARI') {
+    return '';
+  }
+  if (/^SM-|^GT-|^SCH-|^SGH-|^SC-/.test(m)) return 'Samsung';
+  if (/^I\d{4}/.test(m)) return 'iQOO / vivo';
+  if (/^V\d{4}|^PD\d{4}|^VIV/.test(m)) return 'vivo';
+  if (/^CPH|^P[A-Z]{2}\d{2}|^OPD|^PBD|^PF|^PG|^PH/.test(m)) return 'Oppo';
+  if (/^RMX/.test(m)) return 'Realme';
+  if (/^PIXEL/.test(m)) return 'Google';
+  if (/^IPHONE|^IPAD/.test(m)) return 'Apple';
+  if (/^(ONEPLUS|KB\d|LE\d|IN\d|BE\d|DN\d|GM\d|HD\d|MT\d|NE\d|DE\d|IV\d|PJ\d)/.test(m)) return 'OnePlus';
+  if (/^(M\d{4}|21\d{2}|22\d{2}|23\d{2}|24\d{2}|25\d{2}|REDMI|POCO|XIAOMI|MI\s)/.test(m)) return 'Xiaomi / Redmi';
+  if (/^XT\d|MOTO/.test(m)) return 'Motorola';
+  if (/^A0\d{2}|^A1\d{2}|^AIN/.test(m)) return 'Nothing';
+  if (/^X\d{3,4}/.test(m)) return 'Infinix';
+  if (/^(KI|CL|BF|CH|LG|LI|KL)\d/.test(m)) return 'Tecno';
+  if (/^ASUS_|^ZS|^AI2/.test(m)) return 'ASUS';
+  if (/^XQ-|^SO-/.test(m)) return 'Sony';
+  if (/^NOA|^NOKIA|^TA-/.test(m)) return 'Nokia';
+  if (/^LAVA|^LZX|^LXX/.test(m)) return 'Lava';
+  return '';
+}
+
+export function formatModelWithBrand(model: string): string {
+  const clean = model.trim();
+  if (!clean) return 'Unavailable';
+  const brand = resolvePhoneBrand(clean);
+  if (!brand) return clean;
+  if (clean.toLowerCase().includes(brand.toLowerCase().split(' ')[0])) return clean;
+  return `${clean} / ${brand}`;
+}

@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import {
   Bell,
   Check,
+  Copy,
   Download,
   Eye,
   ExternalLink,
@@ -11,7 +12,9 @@ import {
   LogOut,
   Menu,
   MessageSquarePlus,
+  Package,
   Play,
+  Plus,
   Search,
   Send,
   Settings,
@@ -19,6 +22,7 @@ import {
   Smile,
   Star,
   Tv,
+  UserPlus,
   X,
 } from 'lucide-react';
 import { api, formatFileSize, formatRelativeDate, formatRemainingTime } from '../lib/api';
@@ -30,6 +34,8 @@ import {
 } from '../lib/telemetry';
 import type { ClientDeviceContext } from '../lib/telemetry';
 import type {
+  FriendSearchResult,
+  FriendSummary,
   MediaDownloadLink,
   NotificationItem,
   PublicVaultConfig,
@@ -40,6 +46,7 @@ import type {
 } from '../types';
 import { AppIcon } from './AppIcon';
 import { AvatarDisplay, SafeHtmlBox } from './AvatarDisplay';
+import { FriendChatModal } from './FriendChatModal';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
 import { VerifiedBadge } from './VerifiedBadge';
 
@@ -56,6 +63,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
+  const [railSection, setRailSection] = useState<'all' | 'apk' | 'media'>('all');
   const [selectedApk, setSelectedApk] = useState<VaultFile | null>(null);
   const [selectedMedia, setSelectedMedia] = useState<VaultFile | null>(null);
   const [showTrailer, setShowTrailer] = useState(false);
@@ -82,6 +90,17 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
   const [reqErr, setReqErr] = useState('');
   const [myRequests, setMyRequests] = useState<UserRequestItem[]>([]);
   const [myReqLoading, setMyReqLoading] = useState(false);
+
+  // Friends & Direct Messaging state
+  const [friends, setFriends] = useState<FriendSummary[]>([]);
+  const [addFriendOpen, setAddFriendOpen] = useState(false);
+  const [friendSearchQuery, setFriendSearchQuery] = useState('');
+  const [friendResults, setFriendResults] = useState<FriendSearchResult[]>([]);
+  const [friendSearching, setFriendSearching] = useState(false);
+  const [friendActionMsg, setFriendActionMsg] = useState('');
+  const [copiedOwnId, setCopiedOwnId] = useState(false);
+  const [activeChatFriend, setActiveChatFriend] = useState<FriendSummary | null>(null);
+  const [respondingFriendReqId, setRespondingFriendReqId] = useState<string | null>(null);
 
   // Weekly "Still remember password? 😁" check-in state
   const [showCheckIn, setShowCheckIn] = useState(session.reminderDue);
@@ -226,13 +245,94 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
           // Non-blocking
         });
     };
+    const loadFriends = () => {
+      api
+        .getFriends()
+        .then((res) => {
+          if (active) setFriends(res.friends);
+        })
+        .catch(() => {
+          // Non-blocking
+        });
+    };
     loadNotifs();
-    const timer = window.setInterval(loadNotifs, 45_000);
+    loadFriends();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadNotifs();
+        loadFriends();
+      }
+    }, 20_000);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
   }, [isVipUser]);
+
+  async function refreshFriends() {
+    if (!isVipUser) return;
+    try {
+      const res = await api.getFriends();
+      setFriends(res.friends);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleFriendSearch(q: string) {
+    setFriendSearchQuery(q);
+    setFriendActionMsg('');
+    const clean = q.trim();
+    if (!clean) {
+      setFriendResults([]);
+      return;
+    }
+    setFriendSearching(true);
+    try {
+      const res = await api.searchUsersForFriend(clean);
+      setFriendResults(res.results);
+    } catch {
+      setFriendResults([]);
+    } finally {
+      setFriendSearching(false);
+    }
+  }
+
+  async function handleSendFriendReq(target: FriendSearchResult) {
+    setFriendActionMsg('');
+    try {
+      await api.sendFriendRequest(target.id);
+      setFriendResults((prev) =>
+        prev.map((r) => (r.id === target.id ? { ...r, relation: 'outgoing' } : r))
+      );
+      setFriendActionMsg(`Friend request sent to @${target.username}! Waiting for them to accept.`);
+    } catch (err) {
+      setFriendActionMsg(err instanceof Error ? err.message : 'Could not send request.');
+    }
+  }
+
+  async function handleRespondFriendReq(friendshipId: string, action: 'accept' | 'decline') {
+    setRespondingFriendReqId(friendshipId);
+    try {
+      await api.respondFriendRequest(friendshipId, action);
+      // Auto-remove notification from UI immediately (server also deleted it!)
+      setNotifications((prev) => prev.filter((n) => n.friendRequestId !== friendshipId));
+      if (action === 'accept') {
+        await refreshFriends();
+      }
+      setFriendResults((prev) =>
+        prev.map((r) =>
+          r.friendshipId === friendshipId
+            ? { ...r, relation: action === 'accept' ? 'friends' : 'none' }
+            : r
+        )
+      );
+    } catch {
+      // ignore
+    } finally {
+      setRespondingFriendReqId(null);
+    }
+  }
 
   async function openNotificationsModal() {
     setNotifOpen(true);
@@ -604,7 +704,92 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-8">
+      <div className="flex min-h-[calc(100vh-4rem)]">
+        {/* Discord-inspired Slim Left Rail */}
+        <aside className="w-[54px] sm:w-16 shrink-0 bg-[#090B0E] border-r border-white/8 py-3 flex flex-col items-center gap-2.5 sticky top-16 h-[calc(100vh-4rem)] overflow-y-auto">
+          <button
+            type="button"
+            title="APKs"
+            aria-label="Show APKs"
+            onClick={() => setRailSection((prev) => (prev === 'apk' ? 'all' : 'apk'))}
+            className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all shrink-0 ${
+              railSection === 'apk'
+                ? 'bg-[#CFA35B] text-[#0B0D11] rounded-2xl'
+                : 'bg-[#141821] text-[#CFA35B] hover:bg-[#1D2432]'
+            }`}
+          >
+            <Package className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
+            title="Movies & Series"
+            aria-label="Show Movies & Series"
+            onClick={() => setRailSection((prev) => (prev === 'media' ? 'all' : 'media'))}
+            className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all shrink-0 ${
+              railSection === 'media'
+                ? 'bg-[#CFA35B] text-[#0B0D11] rounded-2xl'
+                : 'bg-[#141821] text-sky-300 hover:bg-[#1D2432]'
+            }`}
+          >
+            <Film className="w-5 h-5" />
+          </button>
+
+          {isVipUser && (
+            <>
+              <button
+                type="button"
+                title="Add Friend"
+                aria-label="Add Friend"
+                onClick={() => {
+                  setFriendActionMsg('');
+                  setAddFriendOpen(true);
+                }}
+                className="w-10 h-10 rounded-xl bg-[#141821] border border-dashed border-white/20 text-emerald-400 hover:bg-emerald-500/15 hover:border-emerald-400/50 flex items-center justify-center transition-colors shrink-0"
+              >
+                <Plus className="w-5 h-5" />
+              </button>
+
+              {friends.length > 0 && (
+                <div className="w-7 h-px bg-white/12 my-0.5 shrink-0" />
+              )}
+
+              {friends.map((fr) => (
+                <button
+                  key={fr.id}
+                  type="button"
+                  title={`${fr.name} (@${fr.username})`}
+                  aria-label={`Chat with ${fr.name}`}
+                  onClick={() => setActiveChatFriend(fr)}
+                  className="relative group shrink-0"
+                >
+                  <AvatarDisplay
+                    src={fr.avatarUrl}
+                    html={fr.avatarHtml}
+                    frameHtml={fr.avatarFrameHtml}
+                    name={fr.name}
+                    color={fr.avatarColor}
+                    className="w-10 h-10 ring-1 ring-white/10 group-hover:ring-[#CFA35B] transition-all"
+                    textClassName="text-xs"
+                    roundedClass="rounded-xl"
+                  />
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full border-2 border-[#090B0E] absolute -bottom-0.5 -right-0.5 ${
+                      fr.isOnline ? 'bg-emerald-400' : 'bg-[#4B5563]'
+                    }`}
+                  />
+                  {fr.unreadCount > 0 && (
+                    <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
+                      {fr.unreadCount > 9 ? '9+' : fr.unreadCount}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </>
+          )}
+        </aside>
+
+        <main className="flex-1 min-w-0 max-w-6xl mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-7">
         {/* Friendly Weekly Password Check-In Card */}
         {showCheckIn && (
           <section className="rounded-xl bg-[#141821] border border-[#CFA35B]/30 p-5 sm:p-6">
@@ -720,28 +905,44 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
           </div>
 
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 text-[#6B7280] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="search"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && isVipUser) {
-                    const trimmed = search.trim();
-                    if (trimmed.length >= 2) {
-                      lastSearchRef.current = { query: trimmed, at: Date.now() };
-                      void sendTelemetryEvent({
-                        type: 'search',
-                        label: 'Searched vault',
-                        query: trimmed,
-                      });
+            <div className="flex items-center gap-2 flex-1 min-w-0">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && isVipUser) {
+                      const trimmed = search.trim();
+                      if (trimmed.length >= 2) {
+                        lastSearchRef.current = { query: trimmed, at: Date.now() };
+                        void sendTelemetryEvent({
+                          type: 'search',
+                          label: 'Searched vault',
+                          query: trimmed,
+                        });
+                      }
                     }
-                  }
-                }}
-                placeholder="Search apps, movies, series, or descriptions..."
-                className="w-full pl-11 pr-4 py-3 rounded-xl bg-[#12151C] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B] transition-colors"
-              />
+                  }}
+                  placeholder="Search apps, movies, series..."
+                  className="w-full pl-10 pr-3 py-2.5 rounded-xl bg-[#12151C] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B] transition-colors"
+                />
+              </div>
+              {isVipUser && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFriendActionMsg('');
+                    setAddFriendOpen(true);
+                  }}
+                  aria-label="Add Friend"
+                  title="Add Friend"
+                  className="w-11 h-10 rounded-xl bg-[#12151C] border border-white/10 hover:border-[#CFA35B]/60 text-[#CFA35B] flex items-center justify-center shrink-0 transition-colors"
+                >
+                  <UserPlus className="w-4 h-4" />
+                </button>
+              )}
             </div>
 
             {categories.length > 2 && (
@@ -805,7 +1006,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
           ) : (
             <>
               {/* APK Section (Always Shown First) */}
-              {apkFiles.length > 0 && (
+              {railSection !== 'media' && apkFiles.length > 0 && (
                 <section className="space-y-4">
                   <div className="flex items-center justify-between">
                     <h2 className="font-display text-lg font-semibold text-[#F2F4F7]">
@@ -851,7 +1052,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
               )}
 
               {/* Movies & Series Section (Shown Below APKs) */}
-              {mediaFiles.length > 0 && (
+              {railSection !== 'apk' && mediaFiles.length > 0 && (
                 <section className="space-y-4">
                   <div className="flex items-center justify-between">
                     <h2 className="font-display text-lg font-semibold text-[#F2F4F7] flex items-center gap-2">
@@ -959,7 +1160,8 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
             </>
           )}
         </div>
-      </main>
+        </main>
+      </div>
 
       {/* APK Details Modal */}
       {selectedApk && (
@@ -1420,6 +1622,49 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                     {n.html && (
                       <SafeHtmlBox html={n.html} title={n.title} className="min-h-[76px]" />
                     )}
+                    {n.friendRequestId && n.fromUser && (
+                      <div className="pt-2 border-t border-white/8 flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <AvatarDisplay
+                            src={n.fromUser.avatarUrl}
+                            html={n.fromUser.avatarHtml}
+                            frameHtml={n.fromUser.avatarFrameHtml}
+                            name={n.fromUser.name}
+                            color={n.fromUser.avatarColor}
+                            className="w-9 h-9"
+                            textClassName="text-xs"
+                            roundedClass="rounded-lg"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-[#F2F4F7] flex items-center gap-1">
+                              <span className="truncate">{n.fromUser.name}</span>
+                              <VerifiedBadge className="w-3.5 h-3.5" />
+                            </div>
+                            <div className="text-[11px] font-mono text-[#CFA35B] truncate">
+                              @{n.fromUser.username}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={respondingFriendReqId === n.friendRequestId}
+                            onClick={() => void handleRespondFriendReq(n.friendRequestId!, 'accept')}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-500/90 hover:bg-emerald-500 text-white text-[11px] font-semibold disabled:opacity-50"
+                          >
+                            Accept
+                          </button>
+                          <button
+                            type="button"
+                            disabled={respondingFriendReqId === n.friendRequestId}
+                            onClick={() => void handleRespondFriendReq(n.friendRequestId!, 'decline')}
+                            className="px-3 py-1.5 rounded-lg bg-[#161B25] border border-white/12 text-[#CBD2DC] hover:text-red-300 text-[11px] font-medium disabled:opacity-50"
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ))
               )}
@@ -1587,6 +1832,190 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
             </div>
           </div>
         </div>
+      )}
+
+      {/* Add Friend Modal */}
+      {addFriendOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAddFriendOpen(false);
+          }}
+        >
+          <div className="w-full max-w-md max-h-[85vh] overflow-y-auto rounded-2xl bg-[#12151C] border border-white/12 shadow-2xl">
+            <div className="sticky top-0 z-10 bg-[#12151C]/95 backdrop-blur-md px-5 py-4 border-b border-white/8 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <UserPlus className="w-4 h-4 text-[#CFA35B]" />
+                <h2 className="font-display text-base font-semibold text-[#F2F4F7]">Add Friend</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddFriendOpen(false)}
+                aria-label="Close"
+                className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5">
+              {/* Own Profile Card with Copyable @username ID */}
+              <div className="p-3.5 rounded-xl bg-[#0B0D11] border border-white/10 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <AvatarDisplay
+                    src={session.avatarUrl}
+                    html={session.avatarHtml}
+                    frameHtml={session.avatarFrameHtml}
+                    name={session.name}
+                    color={session.avatarColor || '#CFA35B'}
+                    className="w-12 h-12"
+                    textClassName="text-sm"
+                    roundedClass="rounded-xl"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-[#F2F4F7] flex items-center gap-1 min-w-0">
+                      <span className="truncate">{session.name}</span>
+                      <VerifiedBadge className="w-3.5 h-3.5" />
+                    </div>
+                    <div className="text-xs font-mono text-[#CFA35B] truncate">
+                      @{session.username}
+                    </div>
+                  </div>
+                </div>
+                {session.username && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(`@${session.username}`);
+                      setCopiedOwnId(true);
+                      setTimeout(() => setCopiedOwnId(false), 1800);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#161B25] border border-white/12 hover:border-[#CFA35B]/50 text-[11px] font-medium text-[#E5E7EB] shrink-0"
+                  >
+                    {copiedOwnId ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5 text-[#CFA35B]" />}
+                    {copiedOwnId ? 'Copied' : 'Copy ID'}
+                  </button>
+                )}
+              </div>
+
+              {/* Search by @username or Name */}
+              <div className="space-y-2.5">
+                <label className="block text-xs font-medium text-[#CBD2DC]">
+                  Search by ID or Name
+                </label>
+                <div className="relative">
+                  <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={friendSearchQuery}
+                    onChange={(e) => void handleFriendSearch(e.target.value)}
+                    placeholder="Type @username or friend's name..."
+                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B]"
+                  />
+                </div>
+                {friendActionMsg && (
+                  <div className="px-3.5 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200">
+                    {friendActionMsg}
+                  </div>
+                )}
+              </div>
+
+              {/* Results */}
+              <div className="space-y-2">
+                {friendSearching ? (
+                  <div className="text-center text-xs text-[#9CA3AF] py-4">Searching members...</div>
+                ) : friendSearchQuery.trim() && friendResults.length === 0 ? (
+                  <div className="text-center text-xs text-[#6B7280] py-4">No matching members found.</div>
+                ) : (
+                  friendResults.map((u) => (
+                    <div
+                      key={u.id}
+                      className="p-3 rounded-xl bg-[#0B0D11] border border-white/8 flex items-center justify-between gap-2.5"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <AvatarDisplay
+                          src={u.avatarUrl}
+                          html={u.avatarHtml}
+                          frameHtml={u.avatarFrameHtml}
+                          name={u.name}
+                          color={u.avatarColor}
+                          className="w-10 h-10"
+                          textClassName="text-xs"
+                          roundedClass="rounded-lg"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[#F2F4F7] flex items-center gap-1">
+                            <span className="truncate">{u.name}</span>
+                            <VerifiedBadge className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="text-[11px] font-mono text-[#CFA35B] truncate">@{u.username}</div>
+                        </div>
+                      </div>
+                      {u.relation === 'friends' ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const matched = friends.find((f) => f.id === u.id);
+                            setAddFriendOpen(false);
+                            setActiveChatFriend(
+                              matched || {
+                                ...u,
+                                isOnline: false,
+                                unreadCount: 0,
+                              }
+                            );
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#1A202C] border border-white/12 text-[11px] font-medium text-[#E5E7EB] shrink-0"
+                        >
+                          Message
+                        </button>
+                      ) : u.relation === 'outgoing' ? (
+                        <span className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 text-amber-200 text-[10px] font-medium shrink-0">
+                          Pending
+                        </span>
+                      ) : u.relation === 'incoming' && u.friendshipId ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleRespondFriendReq(u.friendshipId!, 'accept')}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-500 text-white text-[11px] font-semibold shrink-0"
+                        >
+                          Accept
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleSendFriendReq(u)}
+                          className="px-3 py-1.5 rounded-lg bg-[#CFA35B] hover:bg-[#DFB772] text-[#0B0D11] text-[11px] font-semibold shrink-0"
+                        >
+                          Add Friend
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Secure Direct Message Chat Modal */}
+      {activeChatFriend && (
+        <FriendChatModal
+          session={session}
+          friend={activeChatFriend}
+          onClose={() => {
+            setActiveChatFriend(null);
+            void refreshFriends();
+          }}
+          onMessagesRead={() => {
+            setFriends((prev) =>
+              prev.map((f) => (f.id === activeChatFriend.id ? { ...f, unreadCount: 0 } : f))
+            );
+          }}
+        />
       )}
 
       {profileOpen && (

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
-import { Check, Eye, EyeOff, KeyRound, LogOut, Trash2, Upload, User, X } from 'lucide-react';
+import { Check, Copy, Eye, EyeOff, KeyRound, LogOut, Trash2, Upload, User, X } from 'lucide-react';
 import { api, formatRemainingTime, getInitials } from '../lib/api';
 import { compressAvatarImage } from '../lib/image';
 import type { AvatarItem, SessionInfo } from '../types';
@@ -44,6 +44,7 @@ export function ProfileSettingsModal({
   const [loadingAvatars, setLoadingAvatars] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<PendingAvatarConfirm | null>(null);
+  const [copiedId, setCopiedId] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [currentPassword, setCurrentPassword] = useState('');
@@ -246,6 +247,25 @@ export function ProfileSettingsModal({
               <p className="text-xs text-[#9CA3AF] tabular-nums">
                 {session.role === 'admin' ? 'Owner' : 'Verified VIP Member'} · {formatRemainingTime(session.sessionExpiresAt)}
               </p>
+              {session.username && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(`@${session.username}`);
+                    setCopiedId(true);
+                    setTimeout(() => setCopiedId(false), 1800);
+                  }}
+                  className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#0B0D11] border border-white/10 hover:border-[#CFA35B]/50 text-[11px] font-mono text-[#CFA35B] transition-colors"
+                  title="Copy user ID"
+                >
+                  <span>@{session.username}</span>
+                  {copiedId ? (
+                    <Check className="w-3 h-3 text-emerald-300" />
+                  ) : (
+                    <Copy className="w-3 h-3 text-[#9CA3AF]" />
+                  )}
+                </button>
+              )}
             </div>
           </div>
           <button
@@ -480,11 +500,9 @@ export function ProfileSettingsModal({
                               }`}
                             >
                               <AvatarDisplay
-                                src={avatarUrl}
-                                html={avatarHtml}
+                                frameOnly
                                 frameHtml={fr.customHtml}
-                                name={name || session.name}
-                                color={avatarColor}
+                                name={fr.label}
                                 className="w-full h-full"
                                 roundedClass="rounded-lg"
                               />

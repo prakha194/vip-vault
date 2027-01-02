@@ -15,11 +15,14 @@ export function stripUnsafeHtml(rawHtml: string): string {
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
 }
 
+const EMPTY_PIXEL =
+  'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
 function buildAvatarSrcDoc(rawHtml: string, imageUrl: string): string {
   const safeUrl =
     imageUrl && (/^https?:\/\//i.test(imageUrl) || /^data:image\/(png|jpeg|jpg|webp);base64,/i.test(imageUrl))
       ? escapeAttr(imageUrl)
-      : '';
+      : EMPTY_PIXEL;
   const stripped = stripUnsafeHtml(rawHtml);
   const injected = stripped.replace(/\{\{\s*IMAGE\s*\}\}/gi, safeUrl);
 
@@ -195,6 +198,7 @@ interface AvatarDisplayProps {
   src?: string;
   html?: string;
   frameHtml?: string;
+  frameOnly?: boolean;
   name: string;
   color?: string;
   className?: string;
@@ -206,6 +210,7 @@ export function AvatarDisplay({
   src,
   html,
   frameHtml,
+  frameOnly = false,
   name,
   color = '#CFA35B',
   className = 'w-10 h-10',
@@ -217,25 +222,27 @@ export function AvatarDisplay({
 
   return (
     <div className={`${className} ${roundedClass} relative overflow-hidden shrink-0`}>
-      {trimmedHtml ? (
-        <iframe
-          title={`${name} animated avatar`}
-          sandbox=""
-          srcDoc={buildAvatarSrcDoc(trimmedHtml, src || '')}
-          className="w-full h-full border-0 pointer-events-none block bg-transparent"
-          loading="lazy"
-        />
-      ) : (
-        <div
-          className={`w-full h-full flex items-center justify-center ${textClassName} font-semibold text-[#0B0D11] overflow-hidden`}
-          style={{ backgroundColor: color }}
-        >
-          {src ? (
-            <img src={src} alt={name} className="w-full h-full object-cover" />
-          ) : (
-            getInitials(name)
-          )}
-        </div>
+      {!frameOnly && (
+        trimmedHtml ? (
+          <iframe
+            title={`${name} animated avatar`}
+            sandbox=""
+            srcDoc={buildAvatarSrcDoc(trimmedHtml, src || '')}
+            className="w-full h-full border-0 pointer-events-none block bg-transparent"
+            loading="lazy"
+          />
+        ) : (
+          <div
+            className={`w-full h-full flex items-center justify-center ${textClassName} font-semibold text-[#0B0D11] overflow-hidden`}
+            style={{ backgroundColor: color }}
+          >
+            {src ? (
+              <img src={src} alt={name} className="w-full h-full object-cover" />
+            ) : (
+              getInitials(name)
+            )}
+          </div>
+        )
       )}
 
       {trimmedFrame && (

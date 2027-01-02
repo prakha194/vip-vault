@@ -55,7 +55,7 @@ import {
 } from '../lib/api';
 import { syncVaultSnapshotToFirestore } from '../lib/firebase';
 import { compressAvatarImage } from '../lib/image';
-import { formatBatteryLabel, formatNetworkLabel, splitDeviceLabel } from '../lib/telemetry';
+import { formatBatteryLabel, formatModelWithBrand, formatNetworkLabel, splitDeviceLabel } from '../lib/telemetry';
 import type {
   AdminDashboardData,
   AvatarItem,
@@ -212,6 +212,9 @@ export function AdminDashboard({
   const [uColor, setUColor] = useState(AVATAR_COLORS[0]);
   const [uAvatarUrl, setUAvatarUrl] = useState('');
   const [uAvatarHtml, setUAvatarHtml] = useState('');
+  const [uAvatarFrameHtml, setUAvatarFrameHtml] = useState('');
+  const [uAvatarUploading, setUAvatarUploading] = useState(false);
+  const uAvatarFileRef = useRef<HTMLInputElement>(null);
   const [uSaving, setUSaving] = useState(false);
   const [uError, setUError] = useState('');
 
@@ -359,6 +362,7 @@ export function AdminDashboard({
     setUColor(AVATAR_COLORS[(data?.users.length || 0) % AVATAR_COLORS.length]);
     setUAvatarUrl('');
     setUAvatarHtml('');
+    setUAvatarFrameHtml('');
     setUError('');
     setUserModalOpen(true);
   }
@@ -374,6 +378,7 @@ export function AdminDashboard({
     setUColor(user.avatarColor || AVATAR_COLORS[0]);
     setUAvatarUrl(user.avatarUrl || '');
     setUAvatarHtml(user.avatarHtml || '');
+    setUAvatarFrameHtml(user.avatarFrameHtml || '');
     setUError('');
     setUserModalOpen(true);
   }
@@ -393,6 +398,7 @@ export function AdminDashboard({
           avatarColor: uColor,
           avatarUrl: uAvatarUrl,
           avatarHtml: uAvatarHtml,
+          avatarFrameHtml: uAvatarFrameHtml,
           ...(uPasscode.trim() ? { passcode: uPasscode.trim() } : {}),
         });
         showToast(`Updated ${uName.trim()}.`);
@@ -407,6 +413,7 @@ export function AdminDashboard({
           avatarColor: uColor,
           avatarUrl: uAvatarUrl || undefined,
           avatarHtml: uAvatarHtml || undefined,
+          avatarFrameHtml: uAvatarFrameHtml || undefined,
         });
         showToast(`Created VIP user ${uName.trim()}. Passcode ready to copy.`);
       }
@@ -1423,13 +1430,13 @@ export function AdminDashboard({
                         return (
                           <article
                             key={file.id}
-                            className="relative rounded-2xl bg-[#12151C] border border-white/8 p-5 flex flex-col justify-between"
+                            className="relative rounded-xl bg-[#12151C] border border-white/8 p-3.5 flex flex-col justify-between"
                           >
                             <div>
-                              <div className="flex items-start justify-between gap-3">
-                                <div className="flex items-start gap-3.5 min-w-0">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-start gap-2.5 min-w-0">
                                   {isMedia ? (
-                                    <div className="w-12 h-[72px] rounded-lg overflow-hidden border border-white/10 bg-[#0B0D11] flex items-center justify-center shrink-0">
+                                    <div className="w-10 h-14 rounded-md overflow-hidden border border-white/10 bg-[#0B0D11] flex items-center justify-center shrink-0">
                                       {file.iconUrl ? (
                                         <img
                                           src={file.iconUrl}
@@ -1438,15 +1445,15 @@ export function AdminDashboard({
                                           className="w-full h-full object-cover"
                                         />
                                       ) : fType === 'series' ? (
-                                        <Tv className="w-5 h-5 text-[#CFA35B]" />
+                                        <Tv className="w-4 h-4 text-[#CFA35B]" />
                                       ) : (
-                                        <Film className="w-5 h-5 text-[#CFA35B]" />
+                                        <Film className="w-4 h-4 text-[#CFA35B]" />
                                       )}
                                     </div>
                                   ) : (
-                                    <AppIcon src={file.iconUrl} name={file.name} className="w-14 h-14" />
+                                    <AppIcon src={file.iconUrl} name={file.name} className="w-11 h-11" />
                                   )}
-                                  <div className="min-w-0 pt-0.5">
+                                  <div className="min-w-0">
                                     <div className="flex items-center gap-1.5">
                                       <span
                                         className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase shrink-0 ${
@@ -1466,7 +1473,7 @@ export function AdminDashboard({
                                         </span>
                                       )}
                                     </div>
-                                    <h3 className="font-display text-base font-semibold text-[#F2F4F7] truncate mt-1">
+                                    <h3 className="font-display text-sm font-semibold text-[#F2F4F7] truncate mt-0.5">
                                       {file.name}
                                     </h3>
                                     <div className="mt-0.5 text-xs text-[#9CA3AF] tabular-nums truncate">
@@ -1504,13 +1511,13 @@ export function AdminDashboard({
                               </div>
 
                               {file.description && (
-                                <p className="mt-3.5 text-xs text-[#B6BDC9] leading-relaxed line-clamp-2">
+                                <p className="mt-2 text-[11px] text-[#B6BDC9] leading-snug line-clamp-1">
                                   {file.description}
                                 </p>
                               )}
                             </div>
 
-                            <div className="mt-5 pt-3.5 border-t border-white/8 flex items-center justify-between gap-3 text-[11px] text-[#7D8596] tabular-nums">
+                            <div className="mt-3 pt-2.5 border-t border-white/8 flex items-center justify-between gap-2 text-[11px] text-[#7D8596] tabular-nums">
                               <div className="truncate">
                                 {isMedia
                                   ? `${linkCount} ${linkCount === 1 ? 'link' : 'links'}`
@@ -1856,9 +1863,9 @@ export function AdminDashboard({
                             const isSafari = /safari/i.test(rawDev) && !/chrome/i.test(rawDev);
                             const displayModel =
                               parsedDev.model !== 'Unavailable'
-                                ? parsedDev.model
+                                ? formatModelWithBrand(parsedDev.model)
                                 : savedModel
-                                  ? `${savedModel}`
+                                  ? formatModelWithBrand(savedModel)
                                   : isFirefox
                                     ? 'Hidden by Firefox'
                                     : isSafari
@@ -2433,10 +2440,9 @@ export function AdminDashboard({
                       <div className="w-20 h-20 rounded-xl bg-[#0B0D11] border border-white/10 flex items-center justify-center overflow-hidden shrink-0">
                         {avatarMode === 'frame' ? (
                           <AvatarDisplay
-                            src={newAvatarUrl}
+                            frameOnly
                             frameHtml={newAvatarHtml}
-                            name="VIP"
-                            color="#2A3140"
+                            name="Frame"
                             className="w-20 h-20"
                             roundedClass="rounded-xl"
                           />
@@ -2572,20 +2578,42 @@ Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`
                     </div>
                   </form>
 
-                  {/* Published Profile Pics Grid */}
+                  {/* Published Profile Pictures & Outer Frames (Separated Categories) */}
                   {!data.avatars || data.avatars.length === 0 ? (
                     <div className="rounded-xl bg-[#12151C] border border-white/8 p-12 text-center">
                       <ImageIcon className="w-8 h-8 text-[#6B7280] mx-auto mb-3" />
                       <h3 className="text-base font-semibold text-[#F2F4F7] mb-1">
-                        No profile pictures published yet
+                        No profile pictures or frames published yet
                       </h3>
                       <p className="text-sm text-[#9CA3AF]">
-                        Upload PNG/JPG/WebP avatars above so VIP users can pick them in their Profile Settings.
+                        Publish images, animated HTML pics, or outer frames above for VIP members.
                       </p>
                     </div>
                   ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-                      {data.avatars.map((avatar) => {
+                    <div className="space-y-6">
+                      {[
+                        {
+                          title: 'Profile Pictures',
+                          items: data.avatars.filter((a) => a.kind !== 'frame'),
+                        },
+                        {
+                          title: 'Outer Frames',
+                          items: data.avatars.filter((a) => a.kind === 'frame'),
+                        },
+                      ]
+                        .filter((g) => g.items.length > 0)
+                        .map((group) => (
+                          <div key={group.title} className="space-y-3">
+                            <div className="flex items-center justify-between">
+                              <h3 className="font-display text-sm font-semibold text-[#F2F4F7]">
+                                {group.title}
+                              </h3>
+                              <span className="text-xs text-[#6B7280] tabular-nums">
+                                {group.items.length}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                              {group.items.map((avatar) => {
                         const menuOpen = openMenuAvatarId === avatar.id;
                         return (
                           <article
@@ -2593,12 +2621,13 @@ Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`
                             className="relative rounded-2xl bg-[#12151C] border border-white/8 p-4 flex items-center gap-4"
                           >
                             <AvatarDisplay
+                              frameOnly={avatar.kind === 'frame'}
                               src={avatar.kind === 'frame' ? '' : avatar.imageUrl}
                               html={avatar.kind === 'frame' ? '' : avatar.customHtml}
                               frameHtml={avatar.kind === 'frame' ? avatar.customHtml : ''}
-                              name={avatar.kind === 'frame' ? 'VIP' : avatar.label}
-                              color={avatar.kind === 'frame' ? '#2A3140' : '#CFA35B'}
-                              className="w-16 h-16 ring-1 ring-white/10"
+                              name={avatar.label}
+                              color="#CFA35B"
+                              className="w-14 h-14 bg-[#0B0D11] ring-1 ring-white/10"
                               roundedClass="rounded-xl"
                             />
                             <div className="min-w-0 flex-1">
@@ -2764,6 +2793,9 @@ Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`
                           </article>
                         );
                       })}
+                            </div>
+                          </div>
+                        ))}
                     </div>
                   )}
                 </div>
@@ -3753,58 +3785,161 @@ Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`
                 </div>
               </div>
 
-              {(uAvatarUrl || uAvatarHtml || (data?.avatars && data.avatars.length > 0)) && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <label className="text-xs font-medium text-[#CBD2DC]">Profile Picture</label>
-                    {(uAvatarUrl || uAvatarHtml) && (
+              {/* Profile Pic Upload / Default + Separate Exclusive Pics & Outer Frames */}
+              <div className="space-y-3 p-3.5 rounded-xl bg-[#0B0D11] border border-white/8">
+                <div className="flex items-center gap-3">
+                  <AvatarDisplay
+                    src={uAvatarUrl}
+                    html={uAvatarHtml}
+                    frameHtml={uAvatarFrameHtml}
+                    name={uName || 'VIP'}
+                    color={uColor}
+                    className="w-12 h-12 ring-1 ring-white/10"
+                    textClassName="text-sm"
+                    roundedClass="rounded-xl"
+                  />
+                  <div className="flex-1 min-w-0 space-y-1.5">
+                    <div className="text-xs font-medium text-[#CBD2DC]">Profile Picture</div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        ref={uAvatarFileRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        className="hidden"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setUAvatarUploading(true);
+                          try {
+                            const url = await compressAvatarImage(file, 256, 0.82);
+                            setUAvatarUrl(url);
+                            setUAvatarHtml('');
+                          } catch (err) {
+                            setUError(err instanceof Error ? err.message : 'Could not process image.');
+                          } finally {
+                            setUAvatarUploading(false);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={uAvatarUploading}
+                        onClick={() => uAvatarFileRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#161B25] border border-white/12 text-[11px] font-medium text-[#E5E7EB] hover:border-[#CFA35B]/50 disabled:opacity-50"
+                      >
+                        <Upload className="w-3 h-3 text-[#CFA35B]" />
+                        {uAvatarUploading ? 'Resizing...' : 'Upload Pic'}
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
                           setUAvatarUrl('');
                           setUAvatarHtml('');
                         }}
-                        className="text-[11px] text-red-300 hover:underline"
+                        className="px-2.5 py-1.5 rounded-lg bg-[#161B25] border border-white/10 text-[11px] text-[#9CA3AF] hover:text-[#F2F4F7]"
                       >
-                        Remove pic
+                        Default Pic
                       </button>
-                    )}
-                  </div>
-                  {data?.avatars && data.avatars.length > 0 && (
-                    <div className="flex flex-wrap gap-2">
-                      {data.avatars.map((av) => {
-                        const selected =
-                          uAvatarUrl === av.imageUrl &&
-                          (uAvatarHtml || '') === (av.customHtml || '');
-                        return (
-                          <button
-                            key={av.id}
-                            type="button"
-                            title={av.label}
-                            onClick={() => {
-                              setUAvatarUrl(av.imageUrl);
-                              setUAvatarHtml(av.customHtml || '');
-                            }}
-                            className={`w-9 h-9 rounded-lg overflow-hidden border transition-all flex items-center justify-center bg-[#0B0D11] ${
-                              selected
-                                ? 'border-[#CFA35B] ring-2 ring-[#CFA35B]/60'
-                                : 'border-white/10 hover:border-white/30'
-                            }`}
-                          >
-                            <AvatarDisplay
-                              src={av.imageUrl}
-                              html={av.customHtml}
-                              name={av.label}
-                              className="w-full h-full"
-                              roundedClass="rounded-lg"
-                            />
-                          </button>
-                        );
-                      })}
                     </div>
-                  )}
+                  </div>
                 </div>
-              )}
+
+                {data?.avatars && data.avatars.some((a) => a.kind !== 'frame') && (
+                  <div className="pt-2 border-t border-white/8 space-y-1.5">
+                    <div className="text-[11px] text-[#9CA3AF]">Exclusive Profile Pics</div>
+                    <div className="flex flex-wrap gap-2">
+                      {data.avatars
+                        .filter((a) => a.kind !== 'frame')
+                        .map((av) => {
+                          const selected =
+                            uAvatarUrl === av.imageUrl &&
+                            (uAvatarHtml || '') === (av.customHtml || '');
+                          return (
+                            <button
+                              key={av.id}
+                              type="button"
+                              title={av.label}
+                              onClick={() => {
+                                setUAvatarUrl(av.imageUrl);
+                                setUAvatarHtml(av.customHtml || '');
+                              }}
+                              className={`w-10 h-10 rounded-lg overflow-hidden border transition-all flex items-center justify-center bg-[#12151C] ${
+                                selected
+                                  ? 'border-[#CFA35B] ring-2 ring-[#CFA35B]/60'
+                                  : 'border-white/10 hover:border-white/30'
+                              }`}
+                            >
+                              <AvatarDisplay
+                                src={av.imageUrl}
+                                html={av.customHtml}
+                                name={av.label}
+                                className="w-full h-full"
+                                roundedClass="rounded-lg"
+                              />
+                            </button>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
+
+                {data?.avatars && data.avatars.some((a) => a.kind === 'frame') && (
+                  <div className="pt-2 border-t border-white/8 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] text-[#9CA3AF]">Exclusive Outer Frames</span>
+                      {uAvatarFrameHtml && (
+                        <button
+                          type="button"
+                          onClick={() => setUAvatarFrameHtml('')}
+                          className="text-[10px] text-red-300 hover:underline"
+                        >
+                          Remove frame
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setUAvatarFrameHtml('')}
+                        className={`w-10 h-10 rounded-lg border text-[10px] font-medium flex items-center justify-center bg-[#12151C] ${
+                          !uAvatarFrameHtml
+                            ? 'border-[#CFA35B] text-[#CFA35B]'
+                            : 'border-white/10 text-[#6B7280] hover:border-white/30'
+                        }`}
+                      >
+                        None
+                      </button>
+                      {data.avatars
+                        .filter((a) => a.kind === 'frame')
+                        .map((fr) => {
+                          const selected = (uAvatarFrameHtml || '') === (fr.customHtml || '');
+                          return (
+                            <button
+                              key={fr.id}
+                              type="button"
+                              title={fr.label}
+                              onClick={() => setUAvatarFrameHtml(fr.customHtml || '')}
+                              className={`w-10 h-10 rounded-lg overflow-hidden border transition-all flex items-center justify-center bg-[#12151C] ${
+                                selected
+                                  ? 'border-[#CFA35B] ring-2 ring-[#CFA35B]/60'
+                                  : 'border-white/10 hover:border-white/30'
+                              }`}
+                            >
+                              <AvatarDisplay
+                                frameOnly
+                                frameHtml={fr.customHtml}
+                                name={fr.label}
+                                className="w-full h-full"
+                                roundedClass="rounded-lg"
+                              />
+                            </button>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <div className="pt-2 flex justify-end gap-2.5">
                 <button

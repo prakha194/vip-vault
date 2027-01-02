@@ -206,11 +206,62 @@ export interface NotificationItem {
   targetUserIds: string[];
   targetUsername?: string;
   linkedRequestId?: string;
+  friendRequestId?: string;
+  fromUser?: {
+    id: string;
+    name: string;
+    username: string;
+    avatarUrl: string;
+    avatarHtml?: string;
+    avatarFrameHtml?: string;
+    avatarColor: string;
+  };
   readByUserIds?: string[];
   isRead?: boolean;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface FriendSummary {
+  id: string;
+  name: string;
+  username: string;
+  avatarUrl: string;
+  avatarHtml?: string;
+  avatarFrameHtml?: string;
+  avatarColor: string;
+  isOnline: boolean;
+  unreadCount: number;
+  lastMessageAt?: string | null;
+}
+
+export interface FriendSearchResult {
+  id: string;
+  name: string;
+  username: string;
+  avatarUrl: string;
+  avatarHtml?: string;
+  avatarFrameHtml?: string;
+  avatarColor: string;
+  relation: 'none' | 'friends' | 'outgoing' | 'incoming';
+  friendshipId?: string;
+}
+
+export interface DirectMessageItem {
+  id: string;
+  pairKey: string;
+  senderId: string;
+  recipientId: string;
+  text: string;
+  imageUrl: string;
+  replyToId?: string;
+  replyToText?: string;
+  replyToSenderName?: string;
+  replyToHasImage?: boolean;
+  reactions: Record<string, string[]>;
+  createdAt: string;
+  readAt: string | null;
 }
 
 export type TelemetryEventType =

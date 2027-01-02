@@ -1,7 +1,10 @@
 import type {
   AdminDashboardData,
   AvatarItem,
+  DirectMessageItem,
   FileAccessMode,
+  FriendSearchResult,
+  FriendSummary,
   NotificationItem,
   PublicVaultConfig,
   SessionInfo,
@@ -201,6 +204,7 @@ export const api = {
     avatarColor?: string;
     avatarUrl?: string;
     avatarHtml?: string;
+    avatarFrameHtml?: string;
   }): Promise<{ ok: boolean }> {
     return requestJson('/api/admin/users', {
       method: 'POST',
@@ -414,6 +418,60 @@ export const api = {
     return requestJson(`/api/admin/notifications/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
+  },
+
+  // Friends & Direct Messaging
+  getFriends(): Promise<{ friends: FriendSummary[] }> {
+    return requestJson('/api/friends');
+  },
+
+  searchUsersForFriend(query: string): Promise<{ results: FriendSearchResult[] }> {
+    return requestJson(`/api/friends/search?q=${encodeURIComponent(query)}`);
+  },
+
+  sendFriendRequest(targetUserId: string): Promise<{ ok: boolean; status: string; friendshipId: string }> {
+    return requestJson('/api/friends/request', {
+      method: 'POST',
+      body: JSON.stringify({ targetUserId }),
+    });
+  },
+
+  respondFriendRequest(
+    friendshipId: string,
+    action: 'accept' | 'decline'
+  ): Promise<{ ok: boolean; status: string }> {
+    return requestJson('/api/friends/respond', {
+      method: 'POST',
+      body: JSON.stringify({ friendshipId, action }),
+    });
+  },
+
+  getDirectMessages(friendId: string): Promise<{ messages: DirectMessageItem[] }> {
+    return requestJson(`/api/dm/${encodeURIComponent(friendId)}`);
+  },
+
+  sendDirectMessage(
+    friendId: string,
+    payload: { text?: string; imageUrl?: string; replyToId?: string }
+  ): Promise<{ ok: boolean; message: DirectMessageItem }> {
+    return requestJson(`/api/dm/${encodeURIComponent(friendId)}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  reactDirectMessage(
+    friendId: string,
+    messageId: string,
+    emoji: string
+  ): Promise<{ ok: boolean; message: DirectMessageItem }> {
+    return requestJson(
+      `/api/dm/${encodeURIComponent(friendId)}/${encodeURIComponent(messageId)}/react`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ emoji }),
+      }
+    );
   },
 };
 

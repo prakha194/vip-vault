@@ -103,6 +103,8 @@ const COL_ACTIVITY = 'vaultActivity';
 const COL_AVATARS = 'vaultAvatars';
 const COL_USER_REQUESTS = 'vaultUserRequests';
 const COL_NOTIFICATIONS = 'vaultNotifications';
+const COL_FRIENDSHIPS = 'vaultFriendships';
+const COL_DIRECT_MESSAGES = 'vaultDirectMessages';
 const COL_TELEMETRY = 'telemetry'; // Subcollection under vaultUsers/{userId}/telemetry (no composite index needed)
 
 const SESSION_COOKIE = 'kv_session';
@@ -270,6 +272,16 @@ interface NotificationRecord {
   targetUserIds: string[];
   targetUsername?: string;
   linkedRequestId?: string;
+  friendRequestId?: string;
+  fromUser?: {
+    id: string;
+    name: string;
+    username: string;
+    avatarUrl: string;
+    avatarHtml?: string;
+    avatarFrameHtml?: string;
+    avatarColor: string;
+  };
   readByUserIds: string[];
   createdBy: string;
   createdAt: string;
@@ -339,6 +351,32 @@ interface ActivityRecord {
   createdAt: string;
 }
 
+interface FriendshipRecord {
+  id: string;
+  pairKey: string;
+  requesterId: string;
+  recipientId: string;
+  status: 'pending' | 'accepted';
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface DirectMessageRecord {
+  id: string;
+  pairKey: string;
+  senderId: string;
+  recipientId: string;
+  textEnc: string; // AES-256-GCM encrypted message body
+  imageUrl: string; // Validated compressed data:image/... URL
+  replyToId?: string;
+  replyToTextEnc?: string;
+  replyToSenderName?: string;
+  replyToHasImage?: boolean;
+  reactions: Record<string, string[]>;
+  createdAt: string;
+  readAt: string | null;
+}
+
 interface VaultStore {
   admin: AdminRecord | null;
   settings: SettingsRecord;
@@ -347,6 +385,8 @@ interface VaultStore {
   avatars: AvatarRecord[];
   userRequests: UserRequestRecord[];
   notifications: NotificationRecord[];
+  friendships: FriendshipRecord[];
+  directMessages: DirectMessageRecord[];
   telemetry: TelemetryRecord[];
   signupRequests: SignupRequestRecord[];
   sessions: SessionRecord[];
@@ -375,6 +415,8 @@ function createInitialStore(): VaultStore {
     avatars: [],
     userRequests: [],
     notifications: [],
+    friendships: [],
+    directMessages: [],
     telemetry: [],
     signupRequests: [],
     sessions: [],
@@ -404,6 +446,8 @@ function loadLocalStore(): VaultStore {
         avatars: Array.isArray(parsed.avatars) ? parsed.avatars : [],
         userRequests: Array.isArray(parsed.userRequests) ? parsed.userRequests : [],
         notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
+        friendships: Array.isArray(parsed.friendships) ? parsed.friendships : [],
+        directMessages: Array.isArray(parsed.directMessages) ? parsed.directMessages : [],
         telemetry: Array.isArray(parsed.telemetry) ? parsed.telemetry : [],
         signupRequests: Array.isArray(parsed.signupRequests) ? parsed.signupRequests : [],
         sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
@@ -858,6 +902,148 @@ async function removeNotification(id: string): Promise<NotificationRecord | null
   const [removed] = list.splice(idx, 1);
   saveLocalStore(localStore!);
   return removed;
+}
+
+// AES-256-GCM encryption-at-rest helper for private friend messages
+const DM_KEY = crypto
+  .createHash('sha256')
+  .update(
+    process.env.DM_ENCRYPTION_SECRET ||
+      `${firebaseProjectId}:dm:${process.env.FIREBASE_SERVICE_ACCOUNT_JSON ? crypto.createHash('sha256').update(process.env.FIREBASE_SERVICE_ACCOUNT_JSON).digest('hex') : 'local-dev-vault-key'}`
+  )
+  .digest();
+
+function encryptDmText(plain: string): string {
+  if (!plain) return '';
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', DM_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc1:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
+}
+
+function decryptDmText(stored?: string): string {
+  if (!stored) return '';
+  if (!stored.startsWith('enc1:')) return stored;
+  try {
+    const [, ivB64, tagB64, dataB64] = stored.split(':');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', DM_KEY, Buffer.from(ivB64, 'base64'));
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
+    const dec = Buffer.concat([
+      decipher.update(Buffer.from(dataB64, 'base64')),
+      decipher.final(),
+    ]);
+    return dec.toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+function makePairKey(userA: string, userB: string): string {
+  return [userA, userB].sort().join('::');
+}
+
+function isSafeChatImageUrl(url: string): boolean {
+  if (!url) return true;
+  if (url.length > 520_000) return false;
+  return /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(url);
+}
+
+async function listFriendships(): Promise<FriendshipRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_FRIENDSHIPS).get();
+    return snap.docs.map((d) => d.data() as FriendshipRecord);
+  }
+  return localStore!.friendships || [];
+}
+
+async function getFriendshipById(id: string): Promise<FriendshipRecord | null> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_FRIENDSHIPS).doc(id).get();
+    return snap.exists ? (snap.data() as FriendshipRecord) : null;
+  }
+  return (localStore!.friendships || []).find((f) => f.id === id) || null;
+}
+
+async function saveFriendship(record: FriendshipRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_FRIENDSHIPS).doc(record.id).set(record);
+    return;
+  }
+  if (!localStore!.friendships) localStore!.friendships = [];
+  const idx = localStore!.friendships.findIndex((f) => f.id === record.id);
+  if (idx >= 0) localStore!.friendships[idx] = record;
+  else localStore!.friendships.push(record);
+  saveLocalStore(localStore!);
+}
+
+async function removeFriendship(id: string): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_FRIENDSHIPS).doc(id).delete();
+    return;
+  }
+  localStore!.friendships = (localStore!.friendships || []).filter((f) => f.id !== id);
+  saveLocalStore(localStore!);
+}
+
+async function listDirectMessagesForPair(pairKey: string, limitCount = 120): Promise<DirectMessageRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_DIRECT_MESSAGES).where('pairKey', '==', pairKey).get();
+    return snap.docs
+      .map((d) => d.data() as DirectMessageRecord)
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+      .slice(-limitCount);
+  }
+  return (localStore!.directMessages || [])
+    .filter((m) => m.pairKey === pairKey)
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+    .slice(-limitCount);
+}
+
+async function listDirectMessagesForRecipient(userId: string): Promise<DirectMessageRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_DIRECT_MESSAGES).where('recipientId', '==', userId).get();
+    return snap.docs.map((d) => d.data() as DirectMessageRecord);
+  }
+  return (localStore!.directMessages || []).filter((m) => m.recipientId === userId);
+}
+
+async function getDirectMessageById(id: string): Promise<DirectMessageRecord | null> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_DIRECT_MESSAGES).doc(id).get();
+    return snap.exists ? (snap.data() as DirectMessageRecord) : null;
+  }
+  return (localStore!.directMessages || []).find((m) => m.id === id) || null;
+}
+
+async function saveDirectMessage(record: DirectMessageRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_DIRECT_MESSAGES).doc(record.id).set(record);
+    return;
+  }
+  if (!localStore!.directMessages) localStore!.directMessages = [];
+  const idx = localStore!.directMessages.findIndex((m) => m.id === record.id);
+  if (idx >= 0) localStore!.directMessages[idx] = record;
+  else localStore!.directMessages.push(record);
+  saveLocalStore(localStore!);
+}
+
+function serializeDm(m: DirectMessageRecord) {
+  return {
+    id: m.id,
+    pairKey: m.pairKey,
+    senderId: m.senderId,
+    recipientId: m.recipientId,
+    text: decryptDmText(m.textEnc),
+    imageUrl: m.imageUrl || '',
+    replyToId: m.replyToId || '',
+    replyToText: decryptDmText(m.replyToTextEnc),
+    replyToSenderName: m.replyToSenderName || '',
+    replyToHasImage: Boolean(m.replyToHasImage),
+    reactions: m.reactions || {},
+    createdAt: m.createdAt,
+    readAt: m.readAt || null,
+  };
 }
 
 async function listAvatars(): Promise<AvatarRecord[]> {
@@ -3035,6 +3221,8 @@ app.post(
     const avatarUrl = avatarUrlRaw && isSafeAvatarUrl(avatarUrlRaw) ? avatarUrlRaw : '';
     const avatarHtml =
       typeof req.body?.avatarHtml === 'string' ? sanitizeAvatarHtml(req.body.avatarHtml) : '';
+    const avatarFrameHtml =
+      typeof req.body?.avatarFrameHtml === 'string' ? sanitizeAvatarHtml(req.body.avatarFrameHtml) : '';
 
     const nowIso = new Date().toISOString();
     const { hash, salt } = hashPassword(passcode);
@@ -3051,6 +3239,7 @@ app.post(
       avatarColor,
       avatarUrl,
       avatarHtml,
+      avatarFrameHtml,
       status: 'active',
       passwordHash: hash,
       passwordSalt: salt,
@@ -4249,6 +4438,8 @@ app.get(
           targetUserIds: [],
           targetUsername: n.targetUsername || '',
           linkedRequestId: n.linkedRequestId || '',
+          friendRequestId: n.friendRequestId || '',
+          ...(n.fromUser ? { fromUser: n.fromUser } : {}),
           isRead,
           createdBy: n.createdBy,
           createdAt: n.createdAt,
@@ -4412,6 +4603,387 @@ app.delete(
     }
     await addActivity('settings', meta.admin?.name || 'Admin', `Deleted notification "${removed.title}".`);
     res.json({ ok: true });
+  })
+);
+
+// ======================== FRIENDS & SECURE DIRECT MESSAGES ========================
+
+app.get(
+  '/api/friends',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.json({ friends: [] });
+      return;
+    }
+    const [allFriendships, allUsers, myIncomingMsgs] = await Promise.all([
+      listFriendships(),
+      listUsers(),
+      listDirectMessagesForRecipient(user.id),
+    ]);
+    const accepted = allFriendships.filter(
+      (f) => f.status === 'accepted' && (f.requesterId === user.id || f.recipientId === user.id)
+    );
+    const friends = accepted
+      .map((f) => {
+        const friendId = f.requesterId === user.id ? f.recipientId : f.requesterId;
+        const fu = allUsers.find((u) => u.id === friendId && u.status === 'active');
+        if (!fu) return null;
+        const fromFriend = myIncomingMsgs.filter((m) => m.senderId === fu.id);
+        const unreadCount = fromFriend.filter((m) => !m.readAt).length;
+        const lastMessageAt = fromFriend.reduce<string | null>((latest, m) => {
+          if (!latest || new Date(m.createdAt).getTime() > new Date(latest).getTime()) return m.createdAt;
+          return latest;
+        }, null);
+        return {
+          id: fu.id,
+          name: fu.name,
+          username: fu.username,
+          avatarUrl: fu.avatarUrl || '',
+          avatarHtml: fu.avatarHtml || '',
+          avatarFrameHtml: fu.avatarFrameHtml || '',
+          avatarColor: fu.avatarColor || '#CFA35B',
+          isOnline: computeIsUserOnline(fu),
+          unreadCount,
+          lastMessageAt,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+      .sort((a, b) => {
+        if (a.unreadCount !== b.unreadCount) return b.unreadCount - a.unreadCount;
+        return a.name.localeCompare(b.name);
+      });
+    res.json({ friends });
+  })
+);
+
+app.get(
+  '/api/friends/search',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.json({ results: [] });
+      return;
+    }
+    const q = (typeof req.query.q === 'string' ? req.query.q : '').trim().replace(/^@+/, '').toLowerCase();
+    if (q.length < 1) {
+      res.json({ results: [] });
+      return;
+    }
+    const [allUsers, allFriendships] = await Promise.all([listUsers(), listFriendships()]);
+    const results = allUsers
+      .filter(
+        (u) =>
+          u.id !== user.id &&
+          u.status === 'active' &&
+          (u.username.toLowerCase().includes(q) || u.name.toLowerCase().includes(q))
+      )
+      .slice(0, 12)
+      .map((u) => {
+        const pairKey = makePairKey(user.id, u.id);
+        const rel = allFriendships.find((f) => f.pairKey === pairKey);
+        let relation: 'none' | 'friends' | 'outgoing' | 'incoming' = 'none';
+        if (rel) {
+          if (rel.status === 'accepted') relation = 'friends';
+          else if (rel.requesterId === user.id) relation = 'outgoing';
+          else relation = 'incoming';
+        }
+        return {
+          id: u.id,
+          name: u.name,
+          username: u.username,
+          avatarUrl: u.avatarUrl || '',
+          avatarHtml: u.avatarHtml || '',
+          avatarFrameHtml: u.avatarFrameHtml || '',
+          avatarColor: u.avatarColor || '#CFA35B',
+          relation,
+          ...(rel ? { friendshipId: rel.id } : {}),
+        };
+      });
+    res.json({ results });
+  })
+);
+
+app.post(
+  '/api/friends/request',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Only VIP members can send friend requests.' });
+      return;
+    }
+    const targetUserId = typeof req.body?.targetUserId === 'string' ? req.body.targetUserId.trim() : '';
+    if (!targetUserId || targetUserId === user.id) {
+      res.status(400).json({ error: 'Invalid user selected.' });
+      return;
+    }
+    const target = await getUserById(targetUserId);
+    if (!target || target.status !== 'active') {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    const pairKey = makePairKey(user.id, target.id);
+    const existing = (await listFriendships()).find((f) => f.pairKey === pairKey);
+    if (existing) {
+      if (existing.status === 'accepted') {
+        res.status(409).json({ error: 'You are already friends!' });
+        return;
+      }
+      res.json({ ok: true, status: 'pending', friendshipId: existing.id });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const friendship: FriendshipRecord = {
+      id: crypto.randomUUID(),
+      pairKey,
+      requesterId: user.id,
+      recipientId: target.id,
+      status: 'pending',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const notif: NotificationRecord = {
+      id: crypto.randomUUID(),
+      title: 'New Friend Request',
+      message: `${user.name} (@${user.username}) wants to connect with you.`,
+      html: '',
+      targetMode: 'only_selected',
+      targetUserIds: [target.id],
+      targetUsername: target.username,
+      friendRequestId: friendship.id,
+      fromUser: {
+        id: user.id,
+        name: user.name,
+        username: user.username,
+        avatarUrl: user.avatarUrl || '',
+        avatarHtml: user.avatarHtml || '',
+        avatarFrameHtml: user.avatarFrameHtml || '',
+        avatarColor: user.avatarColor || '#CFA35B',
+      },
+      readByUserIds: [],
+      createdBy: user.name,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    await Promise.all([
+      saveFriendship(friendship),
+      saveNotification(notif),
+      addActivity('user', user.name, `Sent a friend request to @${target.username}.`),
+    ]);
+    res.status(201).json({ ok: true, status: 'pending', friendshipId: friendship.id });
+  })
+);
+
+app.post(
+  '/api/friends/respond',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Only VIP members can respond to friend requests.' });
+      return;
+    }
+    const friendshipId = typeof req.body?.friendshipId === 'string' ? req.body.friendshipId.trim() : '';
+    const action = req.body?.action === 'accept' ? 'accept' : req.body?.action === 'decline' ? 'decline' : '';
+    if (!friendshipId || !action) {
+      res.status(400).json({ error: 'Invalid friend request action.' });
+      return;
+    }
+    const fr = await getFriendshipById(friendshipId);
+    if (!fr || fr.recipientId !== user.id) {
+      res.status(404).json({ error: 'Friend request not found.' });
+      return;
+    }
+
+    // Auto-delete the friend request notification after accept/decline
+    const allNotifs = await listNotifications();
+    const relatedNotifs = allNotifs.filter((n) => n.friendRequestId === fr.id);
+
+    if (action === 'accept') {
+      fr.status = 'accepted';
+      fr.updatedAt = new Date().toISOString();
+      const requester = await getUserById(fr.requesterId);
+      const tasks: Promise<unknown>[] = [
+        saveFriendship(fr),
+        ...relatedNotifs.map((n) => removeNotification(n.id)),
+        addActivity('user', user.name, `Accepted friend request from @${requester?.username || 'member'}.`),
+      ];
+      if (requester) {
+        const nowIso = new Date().toISOString();
+        tasks.push(
+          saveNotification({
+            id: crypto.randomUUID(),
+            title: 'Friend Request Accepted',
+            message: `${user.name} (@${user.username}) accepted your friend request! Tap their icon on the left to chat.`,
+            html: '',
+            targetMode: 'only_selected',
+            targetUserIds: [requester.id],
+            targetUsername: requester.username,
+            readByUserIds: [],
+            createdBy: user.name,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          })
+        );
+      }
+      await Promise.all(tasks);
+      res.json({ ok: true, status: 'accepted' });
+      return;
+    }
+
+    // Decline: remove friendship + notification cleanly
+    await Promise.all([
+      removeFriendship(fr.id),
+      ...relatedNotifs.map((n) => removeNotification(n.id)),
+    ]);
+    res.json({ ok: true, status: 'declined' });
+  })
+);
+
+app.get(
+  '/api/dm/:friendId',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Direct messaging is for VIP members.' });
+      return;
+    }
+    const friendId = req.params.friendId.trim();
+    const pairKey = makePairKey(user.id, friendId);
+    const fr = (await listFriendships()).find((f) => f.pairKey === pairKey && f.status === 'accepted');
+    if (!fr) {
+      res.status(403).json({ error: 'You can only message accepted friends.' });
+      return;
+    }
+    const msgs = await listDirectMessagesForPair(pairKey, 150);
+    // Mark incoming messages as read
+    const nowIso = new Date().toISOString();
+    const readUpdates: Promise<unknown>[] = [];
+    for (const m of msgs) {
+      if (m.recipientId === user.id && !m.readAt) {
+        m.readAt = nowIso;
+        readUpdates.push(saveDirectMessage(m));
+      }
+    }
+    if (readUpdates.length > 0) await Promise.all(readUpdates);
+    res.json({ messages: msgs.map(serializeDm) });
+  })
+);
+
+app.post(
+  '/api/dm/:friendId',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Direct messaging is for VIP members.' });
+      return;
+    }
+    const friendId = req.params.friendId.trim();
+    const pairKey = makePairKey(user.id, friendId);
+    const fr = (await listFriendships()).find((f) => f.pairKey === pairKey && f.status === 'accepted');
+    if (!fr) {
+      res.status(403).json({ error: 'You can only message accepted friends.' });
+      return;
+    }
+    const textBody = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 2000) : '';
+    const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
+    const replyToId = typeof req.body?.replyToId === 'string' ? req.body.replyToId.trim() : '';
+
+    if (!textBody && !imageUrl) {
+      res.status(400).json({ error: 'Message cannot be empty.' });
+      return;
+    }
+    if (imageUrl && !isSafeChatImageUrl(imageUrl)) {
+      res.status(400).json({ error: 'Photo must be a compressed PNG/JPG/WebP image under 350 KB.' });
+      return;
+    }
+
+    let replyToTextEnc = '';
+    let replyToSenderName = '';
+    let replyToHasImage = false;
+    if (replyToId) {
+      const targetMsg = await getDirectMessageById(replyToId);
+      if (targetMsg && targetMsg.pairKey === pairKey) {
+        replyToTextEnc = targetMsg.textEnc || '';
+        replyToHasImage = Boolean(targetMsg.imageUrl);
+        if (targetMsg.senderId === user.id) {
+          replyToSenderName = user.name;
+        } else {
+          const fu = await getUserById(friendId);
+          replyToSenderName = fu?.name || 'Friend';
+        }
+      }
+    }
+
+    const record: DirectMessageRecord = {
+      id: crypto.randomUUID(),
+      pairKey,
+      senderId: user.id,
+      recipientId: friendId,
+      textEnc: encryptDmText(textBody),
+      imageUrl,
+      ...(replyToId && (replyToTextEnc || replyToHasImage)
+        ? { replyToId, replyToTextEnc, replyToSenderName, replyToHasImage }
+        : {}),
+      reactions: {},
+      createdAt: new Date().toISOString(),
+      readAt: null,
+    };
+
+    await saveDirectMessage(record);
+    res.status(201).json({ ok: true, message: serializeDm(record) });
+  })
+);
+
+app.post(
+  '/api/dm/:friendId/:messageId/react',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const friendId = req.params.friendId.trim();
+    const pairKey = makePairKey(user.id, friendId);
+    const fr = (await listFriendships()).find((f) => f.pairKey === pairKey && f.status === 'accepted');
+    if (!fr) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const emoji = typeof req.body?.emoji === 'string' ? req.body.emoji.trim().slice(0, 12) : '';
+    if (!emoji) {
+      res.status(400).json({ error: 'Emoji required.' });
+      return;
+    }
+    const msg = await getDirectMessageById(req.params.messageId.trim());
+    if (!msg || msg.pairKey !== pairKey) {
+      res.status(404).json({ error: 'Message not found.' });
+      return;
+    }
+
+    const reactions = { ...(msg.reactions || {}) };
+    const list = Array.isArray(reactions[emoji]) ? [...reactions[emoji]] : [];
+    const idx = list.indexOf(user.id);
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    } else {
+      list.push(user.id);
+    }
+    if (list.length > 0) reactions[emoji] = list;
+    else delete reactions[emoji];
+
+    msg.reactions = reactions;
+    await saveDirectMessage(msg);
+    res.json({ ok: true, message: serializeDm(msg) });
   })
 );
 
