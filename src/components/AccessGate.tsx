@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { signInWithPopup } from 'firebase/auth';
-import { ArrowLeft, Check, Eye, EyeOff, KeyRound, Lock, ShieldCheck, UserPlus } from 'lucide-react';
+import { ArrowLeft, Check, Eye, EyeOff, KeyRound, ShieldCheck, UserPlus } from 'lucide-react';
 import { api } from '../lib/api';
 import { auth, googleProvider, syncAdminLockToFirestore } from '../lib/firebase';
 import type { PublicVaultConfig } from '../types';
@@ -107,9 +107,15 @@ export function AccessGate({ config, onAuthenticated }: AccessGateProps) {
         />
 
         <div className="relative z-10 flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-[#CFA35B]/15 border border-[#CFA35B]/35 flex items-center justify-center">
-            <ShieldCheck className="w-4 h-4 text-[#CFA35B]" />
-          </div>
+          <button
+            type="button"
+            onClick={() => void handleAdminGoogleLogin()}
+            disabled={googleLoading}
+            aria-label={config.vaultName}
+            className="w-9 h-9 rounded-lg bg-[#CFA35B]/15 border border-[#CFA35B]/35 flex items-center justify-center hover:bg-[#CFA35B]/25 transition-colors disabled:opacity-60"
+          >
+            <ShieldCheck className={`w-4 h-4 text-[#CFA35B] ${googleLoading ? 'animate-pulse' : ''}`} />
+          </button>
           <span className="font-display text-lg font-semibold tracking-tight text-[#F2F4F7]">
             {config.vaultName}
           </span>
@@ -138,11 +144,17 @@ export function AccessGate({ config, onAuthenticated }: AccessGateProps) {
       {/* Right Passcode / Signup Surface */}
       <div className="lg:col-span-6 xl:col-span-5 flex flex-col justify-center px-6 py-12 sm:px-12 lg:px-14 relative">
         <div className="w-full max-w-md mx-auto">
-          {/* Mobile Brand Header */}
+          {/* Mobile Brand Header (icon triggers owner Google sign-in) */}
           <div className="flex lg:hidden items-center gap-2.5 mb-8">
-            <div className="w-8 h-8 rounded-lg bg-[#CFA35B]/15 border border-[#CFA35B]/35 flex items-center justify-center">
-              <ShieldCheck className="w-4 h-4 text-[#CFA35B]" />
-            </div>
+            <button
+              type="button"
+              onClick={() => void handleAdminGoogleLogin()}
+              disabled={googleLoading}
+              aria-label={config.vaultName}
+              className="w-8 h-8 rounded-lg bg-[#CFA35B]/15 border border-[#CFA35B]/35 flex items-center justify-center hover:bg-[#CFA35B]/25 transition-colors disabled:opacity-60"
+            >
+              <ShieldCheck className={`w-4 h-4 text-[#CFA35B] ${googleLoading ? 'animate-pulse' : ''}`} />
+            </button>
             <span className="font-display text-lg font-semibold text-[#F2F4F7]">
               {config.vaultName}
             </span>
@@ -216,34 +228,8 @@ export function AccessGate({ config, onAuthenticated }: AccessGateProps) {
                     <UserPlus className="w-4 h-4 text-[#CFA35B]" />
                     <span>Not VIP? Sign up</span>
                   </button>
-                  <p className="mt-3 text-xs text-[#9CA3AF] leading-relaxed">
-                    {config.signupNotice}
-                  </p>
                 </div>
               )}
-
-              <div className="mt-8 pt-5 border-t border-white/6 flex flex-col items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleAdminGoogleLogin}
-                  disabled={googleLoading}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/5 transition-colors disabled:opacity-50"
-                >
-                  <Lock className="w-3.5 h-3.5 text-[#CFA35B]" />
-                  <span>
-                    {googleLoading
-                      ? 'Verifying Google account...'
-                      : config.adminLocked
-                        ? 'Admin sign in with Google'
-                        : 'Claim owner admin with Google'}
-                  </span>
-                </button>
-                {!config.adminLocked && (
-                  <p className="text-[11px] text-[#6B7280] text-center max-w-xs">
-                    The first verified Google account to sign in is permanently locked as the vault admin.
-                  </p>
-                )}
-              </div>
             </>
           ) : (
             <>

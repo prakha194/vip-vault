@@ -38,6 +38,7 @@ export interface SessionInfo {
   picture?: string;
   avatarUrl?: string;
   avatarHtml?: string;
+  savedAvatars?: string[];
   avatarColor?: string;
   greetingNote?: string;
   sessionExpiresAt: string;
@@ -149,6 +150,7 @@ export interface VaultFile {
   accessMode: FileAccessMode;
   hiddenFromUserIds: string[];
   allowedUserIds: string[];
+  viewCount?: number;
   downloadCount: number;
   publishedAt: string;
   updatedAt: string;

@@ -36,6 +36,9 @@ export function ProfileSettingsModal({
   const [avatarColor, setAvatarColor] = useState(session.avatarColor || '#CFA35B');
   const [avatarUrl, setAvatarUrl] = useState(session.avatarUrl || '');
   const [avatarHtml, setAvatarHtml] = useState(session.avatarHtml || '');
+  const [savedAvatars, setSavedAvatars] = useState<string[]>(
+    Array.isArray(session.savedAvatars) ? session.savedAvatars : []
+  );
   const [avatars, setAvatars] = useState<AvatarItem[]>([]);
   const [loadingAvatars, setLoadingAvatars] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
@@ -71,13 +74,24 @@ export function ProfileSettingsModal({
     };
   }, [session.role]);
 
+  const isExclusivePic = (url: string, html: string) =>
+    avatars.some((a) => a.imageUrl === url && (a.customHtml || '') === (html || ''));
+
   const hasCustomUploadedPic =
     session.role === 'user' &&
     !loadingAvatars &&
-    (Boolean(avatarUrl) || Boolean(avatarHtml)) &&
-    !avatars.some(
-      (a) => a.imageUrl === avatarUrl && (a.customHtml || '') === (avatarHtml || '')
-    );
+    Boolean(avatarUrl) &&
+    !avatarHtml &&
+    !isExclusivePic(avatarUrl, avatarHtml);
+
+  function addCurrentToSavedList(url: string) {
+    if (!url || isExclusivePic(url, '')) return;
+    setSavedAvatars((prev) => [url, ...prev.filter((u) => u !== url)].slice(0, 6));
+  }
+
+  function removeFromSavedList(url: string) {
+    setSavedAvatars((prev) => prev.filter((u) => u !== url));
+  }
 
   async function handleAvatarUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -149,6 +163,7 @@ export function ProfileSettingsModal({
         avatarColor: session.role === 'user' ? avatarColor : undefined,
         avatarUrl: session.role === 'user' ? avatarUrl : undefined,
         avatarHtml: session.role === 'user' ? avatarHtml : undefined,
+        savedAvatars: session.role === 'user' ? savedAvatars : undefined,
       });
       await onUpdated();
       setSuccess('Profile updated.');
@@ -333,6 +348,47 @@ export function ProfileSettingsModal({
                       </div>
                     </div>
                   </div>
+
+                  {savedAvatars.length > 0 && (
+                    <div className="pt-2 border-t border-white/8 space-y-2">
+                      <div className="text-[11px] text-[#9CA3AF]">My Uploaded Pics</div>
+                      <div className="flex flex-wrap gap-2">
+                        {savedAvatars.map((url, idx) => {
+                          const selected = avatarUrl === url && !avatarHtml;
+                          return (
+                            <div key={`${url.slice(0, 32)}-${idx}`} className="relative group">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAvatarUrl(url);
+                                  setAvatarHtml('');
+                                }}
+                                className={`w-12 h-12 rounded-lg overflow-hidden border transition-all ${
+                                  selected
+                                    ? 'border-[#CFA35B] ring-2 ring-[#CFA35B]/60'
+                                    : 'border-white/10 hover:border-white/30'
+                                }`}
+                              >
+                                <img
+                                  src={url}
+                                  alt="Saved upload"
+                                  className="w-full h-full object-cover"
+                                />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label="Remove saved pic"
+                                onClick={() => removeFromSavedList(url)}
+                                className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-black/85 border border-white/20 text-[#CBD2DC] hover:text-red-300 flex items-center justify-center"
+                              >
+                                <X className="w-2.5 h-2.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {loadingAvatars ? (
                     <div className="text-[11px] text-[#6B7280]">Loading exclusive profile pics...</div>
@@ -566,26 +622,41 @@ export function ProfileSettingsModal({
                         : 'Do you want to keep your previous uploaded picture or delete it and show your initials?'}
                 </p>
               </div>
-              <div className="flex flex-col sm:flex-row gap-2">
+              <div className="flex flex-col gap-2">
                 <button
                   type="button"
                   onClick={() => {
-                    if (pendingConfirm.kind === 'color') {
-                      setAvatarColor(pendingConfirm.hex);
-                    }
+                    const action = pendingConfirm;
                     setPendingConfirm(null);
+                    addCurrentToSavedList(avatarUrl);
+                    if (action.kind === 'exclusive') {
+                      setAvatarUrl(action.targetUrl);
+                      setAvatarHtml(action.targetHtml);
+                    } else if (action.kind === 'color') {
+                      setAvatarColor(action.hex);
+                    } else if (action.kind === 'upload') {
+                      fileInputRef.current?.click();
+                    } else {
+                      setAvatarUrl('');
+                      setAvatarHtml('');
+                    }
                   }}
-                  className="flex-1 px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/12 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/40"
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/12 text-xs font-medium text-[#E5E7EB] hover:border-[#CFA35B]/50"
                 >
-                  {pendingConfirm.kind === 'color'
-                    ? 'Keep Pic & Update Color'
-                    : 'Keep Previous Pic'}
+                  {pendingConfirm.kind === 'upload'
+                    ? 'Keep Previous & Upload New'
+                    : pendingConfirm.kind === 'color'
+                      ? 'Keep Pic & Update Color'
+                      : pendingConfirm.kind === 'exclusive'
+                        ? 'Keep Previous & Use'
+                        : 'Keep in List & Clear'}
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     const action = pendingConfirm;
                     setPendingConfirm(null);
+                    removeFromSavedList(avatarUrl);
                     if (action.kind === 'exclusive') {
                       setAvatarUrl(action.targetUrl);
                       setAvatarHtml(action.targetHtml);
@@ -594,21 +665,28 @@ export function ProfileSettingsModal({
                       setAvatarUrl('');
                       setAvatarHtml('');
                     } else if (action.kind === 'upload') {
+                      setAvatarUrl('');
+                      setAvatarHtml('');
                       fileInputRef.current?.click();
                     } else {
                       setAvatarUrl('');
                       setAvatarHtml('');
                     }
                   }}
-                  className="flex-1 px-3.5 py-2.5 rounded-lg bg-red-500/90 text-white text-xs font-semibold hover:bg-red-500"
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-red-500/90 text-white text-xs font-semibold hover:bg-red-500"
                 >
-                  {pendingConfirm.kind === 'exclusive'
-                    ? 'Delete Previous & Use'
-                    : pendingConfirm.kind === 'color'
+                  {pendingConfirm.kind === 'upload'
+                    ? 'Delete & Upload New'
+                    : pendingConfirm.kind === 'exclusive' || pendingConfirm.kind === 'color'
                       ? 'Delete Previous & Use'
-                      : pendingConfirm.kind === 'upload'
-                        ? 'Delete & Upload New'
-                        : 'Delete Previous Pic'}
+                      : 'Delete Previous Pic'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingConfirm(null)}
+                  className="w-full px-3.5 py-2 rounded-lg text-xs font-medium text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/5"
+                >
+                  Cancel
                 </button>
               </div>
             </div>

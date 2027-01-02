@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import {
   Check,
   Download,
+  Eye,
   ExternalLink,
   Film,
   KeyRound,
@@ -44,6 +45,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
+  const [selectedApk, setSelectedApk] = useState<VaultFile | null>(null);
   const [selectedMedia, setSelectedMedia] = useState<VaultFile | null>(null);
   const [showTrailer, setShowTrailer] = useState(false);
 
@@ -224,6 +226,24 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
     [filteredFiles]
   );
 
+  async function recordFileView(file: VaultFile) {
+    if (!isVipUser) return;
+    try {
+      const res = await api.trackFileView(file.id);
+      setFiles((prev) =>
+        prev.map((f) => (f.id === file.id ? { ...f, viewCount: res.viewCount } : f))
+      );
+      setSelectedApk((prev) =>
+        prev && prev.id === file.id ? { ...prev, viewCount: res.viewCount } : prev
+      );
+      setSelectedMedia((prev) =>
+        prev && prev.id === file.id ? { ...prev, viewCount: res.viewCount } : prev
+      );
+    } catch {
+      // Non-blocking analytics
+    }
+  }
+
   async function handleMediaLinkClick(file: VaultFile, linkLabel: string) {
     if (isVipUser) {
       void sendTelemetryEvent({
@@ -316,6 +336,9 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
       const res = await api.trackExternalDownload(file.id);
       setFiles((prev) =>
         prev.map((f) => (f.id === file.id ? { ...f, downloadCount: res.downloadCount } : f))
+      );
+      setSelectedApk((prev) =>
+        prev && prev.id === file.id ? { ...prev, downloadCount: res.downloadCount } : prev
       );
     } catch {
       // still allow opening valid external link
@@ -543,9 +566,9 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                 <span>Welcome back, {session.name}</span>
                 {isVipUser && <VerifiedBadge className="w-6 h-6" />}
               </h1>
-              <p className="text-sm text-[#9CA3AF] mt-1">
-                {session.greetingNote || config.welcomeSubtitle}
-              </p>
+              {session.greetingNote && (
+                <p className="text-sm text-[#9CA3AF] mt-1">{session.greetingNote}</p>
+              )}
             </div>
             <div className="text-xs text-[#9CA3AF] tabular-nums shrink-0">
               {files.length} {files.length === 1 ? 'release' : 'releases'} available to your account
@@ -648,92 +671,36 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                       {apkFiles.length} {apkFiles.length === 1 ? 'app' : 'apps'}
                     </span>
                   </div>
-                  <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                  <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 gap-3 sm:gap-4">
                     {apkFiles.map((file) => (
-                      <article
+                      <button
                         key={file.id}
-                        className="group flex flex-col justify-between rounded-2xl bg-[#12151C] border border-white/8 hover:border-[#CFA35B]/40 p-6 transition-colors"
+                        type="button"
+                        onClick={() => {
+                          setSelectedApk(file);
+                          void recordFileView(file);
+                          if (isVipUser) {
+                            void sendTelemetryEvent({
+                              type: 'click',
+                              label: `Viewed APK: ${file.name}`,
+                              targetId: file.id,
+                            });
+                          }
+                        }}
+                        className="group flex flex-col items-center gap-1.5 p-2 rounded-xl hover:bg-white/5 transition-colors text-center min-w-0"
+                        title={file.name}
                       >
-                        <div>
-                          <div className="flex items-start gap-4">
-                            <AppIcon src={file.iconUrl} name={file.name} className="w-16 h-16" />
-                            <div className="min-w-0 flex-1 pt-0.5">
-                              <h3 className="font-display text-lg font-semibold text-[#F2F4F7] leading-snug truncate">
-                                {file.name}
-                              </h3>
-                              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#9CA3AF] tabular-nums">
-                                <span>v{file.version}</span>
-                                <span aria-hidden="true">·</span>
-                                <span>{file.category}</span>
-                                {file.hasDirectFile && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span>{formatFileSize(file.directFileSize)}</span>
-                                  </>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-
-                          {file.description && (
-                            <p className="mt-4 text-sm text-[#B6BDC9] leading-relaxed line-clamp-3">
-                              {file.description}
-                            </p>
-                          )}
+                        <div className="rounded-2xl p-0.5 ring-1 ring-white/10 group-hover:ring-[#CFA35B]/60 transition-all">
+                          <AppIcon
+                            src={file.iconUrl}
+                            name={file.name}
+                            className="w-14 h-14 sm:w-16 sm:h-16"
+                          />
                         </div>
-
-                        <div className="mt-6 pt-4 border-t border-white/8 space-y-2.5">
-                          <div className="flex items-center justify-between text-[11px] text-[#7D8596] tabular-nums">
-                            <span>Updated {formatRelativeDate(file.updatedAt)}</span>
-                            <span>{file.downloadCount} downloads</span>
-                          </div>
-
-                          {file.hasDirectFile || file.externalUrl ? (
-                            <div className="flex items-center gap-2.5">
-                              {file.hasDirectFile && (
-                                <a
-                                  href={`/api/files/${encodeURIComponent(file.id)}/download`}
-                                  onClick={() => {
-                                    if (isVipUser) {
-                                      void sendTelemetryEvent({
-                                        type: 'download',
-                                        label: `Downloaded APK: ${file.name}`,
-                                        targetId: file.id,
-                                      });
-                                    }
-                                  }}
-                                  className="flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span>Download APK</span>
-                                </a>
-                              )}
-                              {file.externalUrl && (
-                                <a
-                                  href={file.externalUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  onClick={() => {
-                                    void handleExternalDownload(file);
-                                  }}
-                                  className={`inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
-                                    file.hasDirectFile
-                                      ? 'bg-[#1A202C] text-[#E5E7EB] border border-white/10 hover:border-white/25'
-                                      : 'flex-1 bg-[#CFA35B] text-[#0B0D11] hover:bg-[#DFB772]'
-                                  }`}
-                                >
-                                  <ExternalLink className="w-3.5 h-3.5" />
-                                  <span>{file.hasDirectFile ? 'Mirror' : 'Open Link'}</span>
-                                </a>
-                              )}
-                            </div>
-                          ) : (
-                            <div className="py-2.5 px-4 rounded-xl bg-[#0B0D11] border border-white/8 text-center text-xs text-[#6B7280]">
-                              Release link not attached yet
-                            </div>
-                          )}
-                        </div>
-                      </article>
+                        <span className="text-[11px] font-medium text-[#E5E7EB] leading-tight line-clamp-1 w-full">
+                          {file.name}
+                        </span>
+                      </button>
                     ))}
                   </div>
                 </section>
@@ -764,6 +731,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                           onClick={() => {
                             setSelectedMedia(item);
                             setShowTrailer(false);
+                            void recordFileView(item);
                             if (isVipUser) {
                               void sendTelemetryEvent({
                                 type: 'click',
@@ -848,6 +816,133 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
           )}
         </div>
       </main>
+
+      {/* APK Details Modal */}
+      {selectedApk && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelectedApk(null);
+          }}
+        >
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-[#12151C] border border-white/12 shadow-2xl">
+            <div className="sticky top-0 z-10 bg-[#12151C]/95 backdrop-blur-md px-5 py-4 border-b border-white/8 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="px-2 py-0.5 rounded text-[10px] font-semibold uppercase shrink-0 bg-[#CFA35B]/20 text-[#CFA35B]">
+                  APK
+                </span>
+                <h2 className="font-display text-base font-semibold text-[#F2F4F7] truncate">
+                  {selectedApk.name}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedApk(null)}
+                aria-label="Close"
+                className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5">
+              <div className="flex items-start gap-4">
+                <AppIcon
+                  src={selectedApk.iconUrl}
+                  name={selectedApk.name}
+                  className="w-16 h-16 shrink-0"
+                />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                    {selectedApk.version && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/6 text-[#E5E7EB]">
+                        v{selectedApk.version}
+                      </span>
+                    )}
+                    {selectedApk.category && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/6 text-[#CBD2DC]">
+                        {selectedApk.category}
+                      </span>
+                    )}
+                    {selectedApk.hasDirectFile && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/6 text-[#CBD2DC]">
+                        {formatFileSize(selectedApk.directFileSize)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-[#6B7280] tabular-nums flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1">
+                      <Eye className="w-3 h-3" />
+                      {selectedApk.viewCount || 0} views
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{selectedApk.downloadCount} downloads</span>
+                  </div>
+                  <div className="text-[11px] text-[#6B7280]">
+                    Updated {formatRelativeDate(selectedApk.updatedAt)}
+                  </div>
+                </div>
+              </div>
+
+              {selectedApk.description && (
+                <div className="space-y-1.5 pt-3 border-t border-white/8">
+                  <div className="text-xs font-semibold text-[#F2F4F7]">Details</div>
+                  <p className="text-xs text-[#CBD2DC] leading-relaxed whitespace-pre-line">
+                    {selectedApk.description}
+                  </p>
+                </div>
+              )}
+
+              <div className="pt-3 border-t border-white/8">
+                {selectedApk.hasDirectFile || selectedApk.externalUrl ? (
+                  <div className="flex items-center gap-2.5">
+                    {selectedApk.hasDirectFile && (
+                      <a
+                        href={`/api/files/${encodeURIComponent(selectedApk.id)}/download`}
+                        onClick={() => {
+                          if (isVipUser) {
+                            void sendTelemetryEvent({
+                              type: 'download',
+                              label: `Downloaded APK: ${selectedApk.name}`,
+                              targetId: selectedApk.id,
+                            });
+                          }
+                        }}
+                        className="flex-1 inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download APK</span>
+                      </a>
+                    )}
+                    {selectedApk.externalUrl && (
+                      <a
+                        href={selectedApk.externalUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => void handleExternalDownload(selectedApk)}
+                        className={`inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
+                          selectedApk.hasDirectFile
+                            ? 'bg-[#1A202C] text-[#E5E7EB] border border-white/10 hover:border-white/25'
+                            : 'flex-1 bg-[#CFA35B] text-[#0B0D11] hover:bg-[#DFB772]'
+                        }`}
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>{selectedApk.hasDirectFile ? 'Mirror' : 'Open Link'}</span>
+                      </a>
+                    )}
+                  </div>
+                ) : (
+                  <div className="py-3 px-4 rounded-xl bg-[#0B0D11] border border-white/8 text-center text-xs text-[#6B7280]">
+                    Release link not attached yet
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Movie / Series Details & Download Links Modal */}
       {selectedMedia && (
@@ -960,8 +1055,15 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                     </div>
                   )}
 
-                  <div className="text-[11px] text-[#6B7280] tabular-nums pt-0.5">
-                    {selectedMedia.downloadCount} downloads · Updated {formatRelativeDate(selectedMedia.updatedAt)}
+                  <div className="text-[11px] text-[#6B7280] tabular-nums pt-0.5 flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1">
+                      <Eye className="w-3 h-3" />
+                      {selectedMedia.viewCount || 0} views
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{selectedMedia.downloadCount} downloads</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Updated {formatRelativeDate(selectedMedia.updatedAt)}</span>
                   </div>
                 </div>
               </div>

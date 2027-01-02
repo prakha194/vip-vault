@@ -256,3 +256,37 @@ export function formatBatteryLabel(percent: number | null, charging: boolean | n
   if (percent === null || percent === undefined) return 'Unavailable';
   return `${percent}%${charging ? ' ⚡' : ''}`;
 }
+
+export function splitDeviceLabel(rawLabel?: string | null): { model: string; device: string } {
+  const clean = (rawLabel || '').trim();
+  if (!clean) return { model: 'Unavailable', device: 'Unavailable' };
+
+  const parts = clean
+    .split('·')
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  if (parts.length >= 3) {
+    // Format from formatDeviceLabel with Client Hints / UA model:
+    // e.g. "I2407 · Android 16 · Chrome" -> model: "I2407", device: "Android 16 · Chrome"
+    return {
+      model: parts[0],
+      device: parts.slice(1).join(' · '),
+    };
+  }
+
+  if (parts.length === 2) {
+    // Could be "Chrome · Android" or "Safari · iPhone" or "SM-S928B · Android"
+    const [a, b] = parts;
+    const isBrowserFirst = /^(chrome|safari|firefox|edge|opera|brave|samsung internet|browser)/i.test(a);
+    if (isBrowserFirst) {
+      return {
+        model: /iphone|ipad/i.test(b) ? b : 'Unavailable',
+        device: `${b} · ${a}`,
+      };
+    }
+    return { model: a, device: b };
+  }
+
+  return { model: 'Unavailable', device: clean };
+}

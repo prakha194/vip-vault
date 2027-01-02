@@ -101,12 +101,19 @@ export const api = {
     });
   },
 
+  trackFileView(fileId: string): Promise<{ ok: boolean; viewCount: number }> {
+    return requestJson(`/api/files/${encodeURIComponent(fileId)}/view`, {
+      method: 'POST',
+    });
+  },
+
   updateProfile(payload: {
     name: string;
     greetingNote?: string;
     avatarColor?: string;
     avatarUrl?: string;
     avatarHtml?: string;
+    savedAvatars?: string[];
   }): Promise<{ ok: boolean }> {
     return requestJson('/api/profile', {
       method: 'PUT',

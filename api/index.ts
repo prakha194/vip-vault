@@ -162,6 +162,7 @@ interface UserRecord {
   avatarColor: string;
   avatarUrl?: string;
   avatarHtml?: string;
+  savedAvatars?: string[];
   status: 'active' | 'suspended';
   passwordHash: string;
   passwordSalt: string;
@@ -212,6 +213,7 @@ interface FileRecord {
   accessMode: 'all_except' | 'only_selected';
   hiddenFromUserIds: string[];
   allowedUserIds: string[];
+  viewCount?: number;
   downloadCount: number;
   publishedAt: string;
   updatedAt: string;
@@ -693,6 +695,19 @@ async function incrementDownloadCounters(file: FileRecord, user?: UserRecord): P
     user.totalDownloads = (user.totalDownloads || 0) + 1;
     await saveUser(user);
   }
+  return nextCount;
+}
+
+async function incrementFileViewCount(file: FileRecord): Promise<number> {
+  const nextCount = (file.viewCount || 0) + 1;
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_FILES).doc(file.id).update({
+      viewCount: FieldValue.increment(1),
+    });
+    return nextCount;
+  }
+  file.viewCount = nextCount;
+  await saveFile(file);
   return nextCount;
 }
 
@@ -1402,6 +1417,7 @@ function serializeFile(file: FileRecord) {
     accessMode: file.accessMode,
     hiddenFromUserIds: file.hiddenFromUserIds,
     allowedUserIds: file.allowedUserIds,
+    viewCount: typeof file.viewCount === 'number' ? file.viewCount : 0,
     downloadCount: file.downloadCount,
     publishedAt: file.publishedAt,
     updatedAt: file.updatedAt,
@@ -1791,6 +1807,7 @@ app.get(
           avatarColor: user.avatarColor,
           avatarUrl: user.avatarUrl || '',
           avatarHtml: user.avatarHtml || '',
+          savedAvatars: Array.isArray(user.savedAvatars) ? user.savedAvatars : [],
           greetingNote: user.greetingNote,
           sessionStartedAt: session.createdAt,
           sessionExpiresAt: session.expiresAt,
@@ -2040,6 +2057,7 @@ app.get(
               directFileName: file.directFileName,
               directFileSize: file.directFileSize,
               hasDirectFile: Boolean(file.storedFileName),
+              viewCount: typeof file.viewCount === 'number' ? file.viewCount : 0,
               downloadCount: file.downloadCount,
               publishedAt: file.publishedAt,
               updatedAt: file.updatedAt,
@@ -2282,6 +2300,30 @@ app.post(
   })
 );
 
+// Track file detail view count (counts VIP user views; admin previews don't inflate count)
+app.post(
+  '/api/files/:id/view',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    const file = await getFileById(req.params.id);
+    if (!file) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    if (session.role !== 'admin' && (!user || !canUserAccessFile(file, user.id))) {
+      res.status(403).json({ error: 'You do not have access to this file.' });
+      return;
+    }
+    if (session.role === 'admin') {
+      res.json({ ok: true, viewCount: file.viewCount || 0 });
+      return;
+    }
+    const nextCount = await incrementFileViewCount(file);
+    res.json({ ok: true, viewCount: nextCount });
+  })
+);
+
 // Profile update
 app.put(
   '/api/profile',
@@ -2322,6 +2364,20 @@ app.put(
       if (typeof req.body?.avatarHtml === 'string') {
         user.avatarHtml = sanitizeAvatarHtml(req.body.avatarHtml);
       }
+      if (Array.isArray(req.body?.savedAvatars)) {
+        const cleanedSaved: string[] = [];
+        const seen = new Set<string>();
+        for (const item of req.body.savedAvatars) {
+          if (typeof item !== 'string') continue;
+          const trimmed = item.trim();
+          if (!trimmed || seen.has(trimmed)) continue;
+          if (!isSafeAvatarUrl(trimmed)) continue;
+          seen.add(trimmed);
+          cleanedSaved.push(trimmed);
+          if (cleanedSaved.length >= 6) break;
+        }
+        user.savedAvatars = cleanedSaved;
+      }
       await Promise.all([saveUser(user), addActivity('user', user.name, 'Updated personal profile settings.')]);
       res.json({
         ok: true,
@@ -2330,6 +2386,7 @@ app.put(
         avatarColor: user.avatarColor,
         avatarUrl: user.avatarUrl || '',
         avatarHtml: user.avatarHtml || '',
+        savedAvatars: Array.isArray(user.savedAvatars) ? user.savedAvatars : [],
       });
       return;
     }
@@ -3594,6 +3651,7 @@ app.post(
       accessMode: 'all_except',
       hiddenFromUserIds: [],
       allowedUserIds: [],
+      viewCount: 0,
       downloadCount: 0,
       publishedAt: nowIso,
       updatedAt: nowIso,

@@ -13,6 +13,7 @@ import {
   Copy,
   Download,
   Edit3,
+  Eye,
   ExternalLink,
   Film,
   FolderArchive,
@@ -51,7 +52,7 @@ import {
 } from '../lib/api';
 import { syncVaultSnapshotToFirestore } from '../lib/firebase';
 import { compressAvatarImage } from '../lib/image';
-import { formatBatteryLabel, formatNetworkLabel } from '../lib/telemetry';
+import { formatBatteryLabel, formatNetworkLabel, splitDeviceLabel } from '../lib/telemetry';
 import type {
   AdminDashboardData,
   AvatarItem,
@@ -1274,8 +1275,15 @@ export function AdminDashboard({
                                         ? `${file.releaseYear || '—'} · ${file.category}`
                                         : `v${file.version} · ${file.category}`}
                                     </div>
-                                    <div className="mt-1 text-[11px] text-[#CFA35B] tabular-nums">
-                                      Reach: {summarizeFileReach(file, data.users.length)}
+                                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums">
+                                      <span className="text-[#CFA35B]">
+                                        Reach: {summarizeFileReach(file, data.users.length)}
+                                      </span>
+                                      <span className="text-[#6B7280]" aria-hidden="true">·</span>
+                                      <span className="text-[#9CA3AF] inline-flex items-center gap-1">
+                                        <Eye className="w-3 h-3" />
+                                        {file.viewCount || 0} views
+                                      </span>
                                     </div>
                                   </div>
                                 </div>
@@ -1637,18 +1645,35 @@ export function AdminDashboard({
                               )}
                             </div>
                           </div>
-                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0 col-span-2 lg:col-span-1">
-                            <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
-                              <MonitorSmartphone className="w-3.5 h-3.5 text-[#CFA35B] shrink-0" />
-                              <span className="truncate">Device / Model</span>
-                            </div>
-                            <div className="mt-1 font-medium text-[#F2F4F7] break-words">
-                              {userMetrics.user.lastDeviceLabel ||
-                                userMetrics.sessions?.[0]?.userAgentLabel ||
-                                'Unavailable'}
-                            </div>
-                          </div>
-                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0 col-span-2 lg:col-span-1">
+                          {(() => {
+                            const parsedDev = splitDeviceLabel(
+                              userMetrics.user.lastDeviceLabel ||
+                                userMetrics.sessions?.[0]?.userAgentLabel
+                            );
+                            return (
+                              <>
+                                <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0">
+                                  <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
+                                    <MonitorSmartphone className="w-3.5 h-3.5 text-[#CFA35B] shrink-0" />
+                                    <span className="truncate">Model</span>
+                                  </div>
+                                  <div className="mt-1 font-medium text-[#F2F4F7] break-words">
+                                    {parsedDev.model}
+                                  </div>
+                                </div>
+                                <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0">
+                                  <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
+                                    <MonitorSmartphone className="w-3.5 h-3.5 text-[#9CA3AF] shrink-0" />
+                                    <span className="truncate">Device / OS</span>
+                                  </div>
+                                  <div className="mt-1 font-medium text-[#F2F4F7] break-words">
+                                    {parsedDev.device}
+                                  </div>
+                                </div>
+                              </>
+                            );
+                          })()}
+                          <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/6 min-w-0 col-span-2 lg:col-span-3">
                             <div className="flex items-center gap-1.5 text-[11px] text-[#9CA3AF]">
                               <Wifi className="w-3.5 h-3.5 text-[#5B8FB9] shrink-0" />
                               <span className="truncate">Carrier / Network</span>
