@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
+  Ban,
   Bell,
   Check,
   Copy,
@@ -22,9 +23,11 @@ import {
   Star,
   Tv,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import { api, formatFileSize, formatRelativeDate, formatRemainingTime } from '../lib/api';
+import { loadChatCache, saveChatCache } from '../lib/chatUtils';
 import {
   collectDeviceContext,
   sendCloseBeacon,
@@ -35,6 +38,7 @@ import type { ClientDeviceContext } from '../lib/telemetry';
 import type {
   FriendSearchResult,
   FriendSummary,
+  GroupSummary,
   MediaDownloadLink,
   NotificationItem,
   PublicVaultConfig,
@@ -45,7 +49,10 @@ import type {
 } from '../types';
 import { AppIcon } from './AppIcon';
 import { AvatarDisplay, SafeHtmlBox } from './AvatarDisplay';
+import { CreateGroupModal } from './CreateGroupModal';
 import { FriendChatModal } from './FriendChatModal';
+import { GroupAvatar } from './GroupAvatar';
+import { GroupChatModal } from './GroupChatModal';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
 import { ApkAndroidIcon, MoviesClapperIcon } from './RailIcons';
 import { VerifiedBadge } from './VerifiedBadge';
@@ -111,16 +118,27 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
   const [myRequests, setMyRequests] = useState<UserRequestItem[]>([]);
   const [myReqLoading, setMyReqLoading] = useState(false);
 
-  // Friends & Direct Messaging state
-  const [friends, setFriends] = useState<FriendSummary[]>([]);
+  // Friends, Groups & Direct Messaging state (cached locally for instant load on slow networks)
+  const friendsCacheKey = `vault_friends_cache_${session.userId}`;
+  const groupsCacheKey = `vault_groups_cache_${session.userId}`;
+  const [friends, setFriends] = useState<FriendSummary[]>(
+    () => loadChatCache<FriendSummary[]>(friendsCacheKey) || []
+  );
+  const [groups, setGroups] = useState<GroupSummary[]>(
+    () => loadChatCache<GroupSummary[]>(groupsCacheKey) || []
+  );
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [addFriendOpen, setAddFriendOpen] = useState(false);
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [friendSearchQuery, setFriendSearchQuery] = useState('');
   const [friendResults, setFriendResults] = useState<FriendSearchResult[]>([]);
   const [friendSearching, setFriendSearching] = useState(false);
   const [friendActionMsg, setFriendActionMsg] = useState('');
   const [copiedOwnId, setCopiedOwnId] = useState(false);
   const [activeChatFriend, setActiveChatFriend] = useState<FriendSummary | null>(null);
+  const [activeGroup, setActiveGroup] = useState<GroupSummary | null>(null);
   const [respondingFriendReqId, setRespondingFriendReqId] = useState<string | null>(null);
+  const [respondingGroupInviteId, setRespondingGroupInviteId] = useState<string | null>(null);
 
   // Weekly "Still remember password? 😁" check-in state
   const [showCheckIn, setShowCheckIn] = useState(session.reminderDue);
@@ -269,7 +287,21 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
       api
         .getFriends()
         .then((res) => {
-          if (active) setFriends(res.friends);
+          if (!active) return;
+          setFriends(res.friends);
+          saveChatCache(friendsCacheKey, res.friends);
+        })
+        .catch(() => {
+          // Non-blocking
+        });
+    };
+    const loadGroups = () => {
+      api
+        .getGroups()
+        .then((res) => {
+          if (!active) return;
+          setGroups(res.groups);
+          saveChatCache(groupsCacheKey, res.groups);
         })
         .catch(() => {
           // Non-blocking
@@ -277,25 +309,54 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
     };
     loadNotifs();
     loadFriends();
+    loadGroups();
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         loadNotifs();
         loadFriends();
+        loadGroups();
       }
     }, 20_000);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [isVipUser]);
+  }, [isVipUser, friendsCacheKey, groupsCacheKey]);
 
   async function refreshFriends() {
     if (!isVipUser) return;
     try {
       const res = await api.getFriends();
       setFriends(res.friends);
+      saveChatCache(friendsCacheKey, res.friends);
     } catch {
       // ignore
+    }
+  }
+
+  async function refreshGroups() {
+    if (!isVipUser) return;
+    try {
+      const res = await api.getGroups();
+      setGroups(res.groups);
+      saveChatCache(groupsCacheKey, res.groups);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleRespondGroupInvite(groupId: string, action: 'accept' | 'decline') {
+    setRespondingGroupInviteId(groupId);
+    try {
+      await api.respondGroupInvite(groupId, action);
+      setNotifications((prev) => prev.filter((n) => n.groupInviteId !== groupId));
+      if (action === 'accept') {
+        await refreshGroups();
+      }
+    } catch {
+      // ignore
+    } finally {
+      setRespondingGroupInviteId(null);
     }
   }
 
@@ -680,9 +741,9 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
               frameHtml={session.avatarFrameHtml}
               name={session.name}
               color={session.avatarColor || '#CFA35B'}
-              className="w-9 h-9"
-              textClassName="text-xs"
-              roundedClass="rounded-lg"
+              className="w-11 h-11"
+              textClassName="text-sm"
+              roundedClass="rounded-xl"
             />
             <div className="min-w-0">
               <div className="text-sm font-semibold text-[#F2F4F7] flex items-center gap-1.5 max-w-[190px] sm:max-w-[270px]">
@@ -832,26 +893,50 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
             <>
               <button
                 type="button"
-                title="Add Friend"
-                aria-label="Add Friend"
-                onClick={() => {
-                  setFriendActionMsg('');
-                  setAddFriendOpen(true);
-                }}
+                title="Add Friend or Create Group"
+                aria-label="Add Friend or Create Group"
+                onClick={() => setPlusMenuOpen(true)}
                 className="w-10 h-10 rounded-xl bg-[#141821] border border-dashed border-white/20 text-emerald-400 hover:bg-emerald-500/15 hover:border-emerald-400/50 flex items-center justify-center transition-colors shrink-0"
               >
                 <Plus className="w-5 h-5" />
               </button>
 
-              {friends.length > 0 && (
+              {(friends.length > 0 || groups.length > 0) && (
                 <div className="w-7 h-px bg-white/12 my-0.5 shrink-0" />
               )}
+
+              {groups.map((grp) => (
+                <button
+                  key={grp.id}
+                  type="button"
+                  title={`${grp.name} (${grp.memberCount} members)`}
+                  aria-label={`Open group ${grp.name}`}
+                  onClick={() => setActiveGroup(grp)}
+                  className="relative group shrink-0"
+                >
+                  <GroupAvatar
+                    src={grp.avatarUrl}
+                    name={grp.name}
+                    collage={grp.collageAvatars}
+                    className="w-10 h-10 ring-1 ring-white/15 group-hover:ring-[#CFA35B] transition-all"
+                    roundedClass="rounded-xl"
+                  />
+                  <span className="w-3.5 h-3.5 rounded-full bg-[#1C2331] border border-[#090B0E] text-[#CFA35B] flex items-center justify-center absolute -bottom-0.5 -right-0.5">
+                    <Users className="w-2 h-2" />
+                  </span>
+                  {grp.unreadCount > 0 && (
+                    <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
+                      {grp.unreadCount > 9 ? '9+' : grp.unreadCount}
+                    </span>
+                  )}
+                </button>
+              ))}
 
               {friends.map((fr) => (
                 <button
                   key={fr.id}
                   type="button"
-                  title={`${fr.name} (@${fr.username})`}
+                  title={`${fr.name} (@${fr.username})${fr.blockedByMe ? ' · Blocked' : ''}`}
                   aria-label={`Chat with ${fr.name}`}
                   onClick={() => setActiveChatFriend(fr)}
                   className="relative group shrink-0"
@@ -862,16 +947,26 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                     frameHtml={fr.avatarFrameHtml}
                     name={fr.name}
                     color={fr.avatarColor}
-                    className="w-10 h-10 ring-1 ring-white/10 group-hover:ring-[#CFA35B] transition-all"
+                    className={`w-10 h-10 ring-1 transition-all ${
+                      fr.blockedByMe
+                        ? 'ring-red-500/50 grayscale opacity-75'
+                        : 'ring-white/10 group-hover:ring-[#CFA35B]'
+                    }`}
                     textClassName="text-xs"
                     roundedClass="rounded-xl"
                   />
-                  <span
-                    className={`w-2.5 h-2.5 rounded-full border-2 border-[#090B0E] absolute -bottom-0.5 -right-0.5 ${
-                      fr.isOnline ? 'bg-emerald-400' : 'bg-[#4B5563]'
-                    }`}
-                  />
-                  {fr.unreadCount > 0 && (
+                  {fr.blockedByMe ? (
+                    <span className="w-4 h-4 rounded-full bg-red-600 border-2 border-[#090B0E] text-white flex items-center justify-center absolute -bottom-1 -right-1">
+                      <Ban className="w-2.5 h-2.5" />
+                    </span>
+                  ) : (
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full border-2 border-[#090B0E] absolute -bottom-0.5 -right-0.5 ${
+                        fr.isOnline ? 'bg-emerald-400' : 'bg-[#4B5563]'
+                      }`}
+                    />
+                  )}
+                  {!fr.blockedByMe && fr.unreadCount > 0 && (
                     <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
                       {fr.unreadCount > 9 ? '9+' : fr.unreadCount}
                     </span>
@@ -977,59 +1072,6 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                 </button>
               </div>
             )}
-          </section>
-        )}
-
-        {/* Friendly Empty Section Hinglish Reminder Card */}
-        {emptyReminder && (
-          <section className="rounded-xl bg-[#141821] border border-[#CFA35B]/35 p-4 sm:p-5">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#CFA35B]/15 border border-[#CFA35B]/30 flex items-center justify-center shrink-0">
-                  {emptyReminder === 'apk' ? (
-                    <ApkAndroidIcon className="w-7 h-7 rounded-md" />
-                  ) : (
-                    <MoviesClapperIcon className="w-7 h-7 rounded-md" />
-                  )}
-                </div>
-                <div>
-                  <h2 className="font-display text-sm sm:text-base font-semibold text-[#F2F4F7]">
-                    Abhi yaha par kuch bhi nahi hai 😅
-                  </h2>
-                  <p className="text-xs text-[#9CA3AF] mt-1 leading-relaxed">
-                    Agar aapko kuch important chahiye ya koi pasand ki {emptyReminder === 'apk' ? 'app' : 'movie/series'} mangwani hai, toh aap directly Request kar sakte ho ji!
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEmptyReminder(null)}
-                aria-label="Close reminder"
-                className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/5 shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="mt-3.5 flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const targetCat = emptyReminder === 'apk' ? 'apk' : 'movie';
-                  setEmptyReminder(null);
-                  void openRequestModal(targetCat);
-                }}
-                className="px-3.5 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap"
-              >
-                Request Now
-              </button>
-              <button
-                type="button"
-                onClick={() => setEmptyReminder(null)}
-                className="px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/10 text-xs font-medium text-[#CBD2DC] hover:text-[#F2F4F7] transition-colors whitespace-nowrap"
-              >
-                Later
-              </button>
-            </div>
           </section>
         )}
 
@@ -1146,37 +1188,65 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
           ) : (railSection === 'apk' && apkFiles.length === 0) ||
             (railSection === 'media' && mediaFiles.length === 0) ||
             (railSection === 'all' && apkFiles.length === 0 && mediaFiles.length === 0) ? (
-            <div className="rounded-2xl bg-[#12151C] border border-white/8 p-10 text-center space-y-3">
-              <ShieldCheck className="w-8 h-8 text-[#6B7280] mx-auto" />
-              <div className="space-y-1">
-                <h3 className="text-base font-semibold text-[#F2F4F7]">
+            emptyReminder && !search && category === 'All' ? (
+              <section className="rounded-xl bg-[#141821] border border-[#CFA35B]/35 p-4 sm:p-5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-[#CFA35B]/15 border border-[#CFA35B]/30 flex items-center justify-center shrink-0">
+                      {emptyReminder === 'apk' ? (
+                        <ApkAndroidIcon className="w-7 h-7 rounded-md" />
+                      ) : (
+                        <MoviesClapperIcon className="w-7 h-7 rounded-md" />
+                      )}
+                    </div>
+                    <div>
+                      <h2 className="font-display text-sm sm:text-base font-semibold text-[#F2F4F7]">
+                        Abhi yaha par kuch bhi nahi hai 😅
+                      </h2>
+                      <p className="text-xs text-[#9CA3AF] mt-1 leading-relaxed">
+                        Agar aapko kuch important chahiye ya koi pasand ki {emptyReminder === 'apk' ? 'app' : 'movie/series'} mangwani hai, toh aap directly Request kar sakte ho ji!
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEmptyReminder(null)}
+                    aria-label="Close reminder"
+                    className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/5 shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="mt-3.5 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetCat = emptyReminder === 'apk' ? 'apk' : 'movie';
+                      setEmptyReminder(null);
+                      void openRequestModal(targetCat);
+                    }}
+                    className="px-3.5 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap"
+                  >
+                    Request Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEmptyReminder(null)}
+                    className="px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/10 text-xs font-medium text-[#CBD2DC] hover:text-[#F2F4F7] transition-colors whitespace-nowrap"
+                  >
+                    Later
+                  </button>
+                </div>
+              </section>
+            ) : (
+              <div className="py-16 text-center">
+                <p className="text-sm font-medium text-[#9CA3AF]">
                   {search || category !== 'All'
                     ? 'No matching files found'
-                    : railSection === 'apk' && totalApkCount === 0
-                      ? 'Abhi koi APK available nahi hai'
-                      : railSection === 'media' && totalMediaCount === 0
-                        ? 'Abhi koi movie ya series available nahi hai'
-                        : 'No releases assigned yet'}
-                </h3>
-                <p className="text-xs text-[#9CA3AF] max-w-md mx-auto">
-                  {search || category !== 'All'
-                    ? 'Try a different search term or clear your filter.'
-                    : 'Agar aapko kuch chahiye toh Request button dabake seedha admin ko bata sakte ho!'}
+                    : 'nothing right now 😂'}
                 </p>
               </div>
-              {isVipUser && !search && category === 'All' && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void openRequestModal(railSection === 'media' ? 'movie' : 'apk')
-                  }
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors"
-                >
-                  <MessageSquarePlus className="w-3.5 h-3.5" />
-                  Request {railSection === 'media' ? 'Movie / Series' : 'APK / File'}
-                </button>
-              )}
-            </div>
+            )
           ) : (
             <>
               {/* APK Section (Always Shown First) */}
@@ -1839,6 +1909,44 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                         </div>
                       </div>
                     )}
+                    {n.groupInviteId && n.groupInfo && (
+                      <div className="pt-2 border-t border-white/8 flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <GroupAvatar
+                            src={n.groupInfo.avatarUrl}
+                            name={n.groupInfo.name}
+                            className="w-9 h-9"
+                            roundedClass="rounded-lg"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-[#F2F4F7] truncate">
+                              {n.groupInfo.name}
+                            </div>
+                            <div className="text-[11px] text-[#9CA3AF] truncate">
+                              {n.groupInfo.memberCount} members · Group Invite
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={respondingGroupInviteId === n.groupInviteId}
+                            onClick={() => void handleRespondGroupInvite(n.groupInviteId!, 'accept')}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-500/90 hover:bg-emerald-500 text-white text-[11px] font-semibold disabled:opacity-50"
+                          >
+                            Join
+                          </button>
+                          <button
+                            type="button"
+                            disabled={respondingGroupInviteId === n.groupInviteId}
+                            onClick={() => void handleRespondGroupInvite(n.groupInviteId!, 'decline')}
+                            className="px-3 py-1.5 rounded-lg bg-[#161B25] border border-white/12 text-[#CBD2DC] hover:text-red-300 text-[11px] font-medium disabled:opacity-50"
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ))
               )}
@@ -2175,6 +2283,86 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
         </div>
       )}
 
+      {/* Plus Menu Picker Modal: Add Friend or Create Group */}
+      {plusMenuOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add Friend or Create Group"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPlusMenuOpen(false);
+          }}
+        >
+          <div className="w-full max-w-xs rounded-2xl bg-[#141821] border border-white/12 p-5 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-base font-semibold text-[#F2F4F7]">Connect</h3>
+              <button
+                type="button"
+                onClick={() => setPlusMenuOpen(false)}
+                aria-label="Close"
+                className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/6"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setPlusMenuOpen(false);
+                  setFriendActionMsg('');
+                  setAddFriendOpen(true);
+                }}
+                className="w-full px-4 py-3 rounded-xl bg-[#0B0D11] border border-white/10 hover:border-[#CFA35B]/60 text-left flex items-center gap-3 transition-colors"
+              >
+                <div className="w-9 h-9 rounded-lg bg-[#CFA35B]/15 text-[#CFA35B] flex items-center justify-center shrink-0">
+                  <UserPlus className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-sm font-semibold text-[#F2F4F7]">Add Friend</div>
+                  <div className="text-[11px] text-[#9CA3AF]">Search by @username ID or name</div>
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlusMenuOpen(false);
+                  setCreateGroupOpen(true);
+                }}
+                className="w-full px-4 py-3 rounded-xl bg-[#0B0D11] border border-white/10 hover:border-emerald-400/50 text-left flex items-center gap-3 transition-colors"
+              >
+                <div className="w-9 h-9 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center shrink-0">
+                  <Users className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-sm font-semibold text-[#F2F4F7]">Create Group</div>
+                  <div className="text-[11px] text-[#9CA3AF]">Masked chat with @all &amp; temp IDs</div>
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create Group Modal */}
+      {createGroupOpen && (
+        <CreateGroupModal
+          session={session}
+          friends={friends}
+          onClose={() => setCreateGroupOpen(false)}
+          onCreated={(grp) => {
+            setCreateGroupOpen(false);
+            setGroups((prev) => {
+              const next = [grp, ...prev.filter((g) => g.id !== grp.id)];
+              saveChatCache(groupsCacheKey, next);
+              return next;
+            });
+            setActiveGroup(grp);
+          }}
+        />
+      )}
+
       {/* Secure Direct Message Chat Modal */}
       {activeChatFriend && (
         <FriendChatModal
@@ -2188,8 +2376,50 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
             setFriends((prev) => {
               const target = prev.find((f) => f.id === activeChatFriend.id);
               if (!target || target.unreadCount === 0) return prev;
-              return prev.map((f) => (f.id === activeChatFriend.id ? { ...f, unreadCount: 0 } : f));
+              const next = prev.map((f) => (f.id === activeChatFriend.id ? { ...f, unreadCount: 0 } : f));
+              saveChatCache(friendsCacheKey, next);
+              return next;
             });
+          }}
+          onBlockChanged={(friendId, blockedByMe) => {
+            setFriends((prev) => {
+              const next = prev.map((f) => (f.id === friendId ? { ...f, blockedByMe } : f));
+              saveChatCache(friendsCacheKey, next);
+              return next;
+            });
+          }}
+        />
+      )}
+
+      {/* Masked Group Chat Modal */}
+      {activeGroup && (
+        <GroupChatModal
+          session={session}
+          group={groups.find((g) => g.id === activeGroup.id) || activeGroup}
+          onClose={() => {
+            setActiveGroup(null);
+            void refreshGroups();
+          }}
+          onMessagesRead={() => {
+            setGroups((prev) => {
+              const target = prev.find((g) => g.id === activeGroup.id);
+              if (!target || target.unreadCount === 0) return prev;
+              const next = prev.map((g) => (g.id === activeGroup.id ? { ...g, unreadCount: 0 } : g));
+              saveChatCache(groupsCacheKey, next);
+              return next;
+            });
+          }}
+          onLeftGroup={() => {
+            setGroups((prev) => {
+              const next = prev.filter((g) => g.id !== activeGroup.id);
+              saveChatCache(groupsCacheKey, next);
+              return next;
+            });
+            setActiveGroup(null);
+          }}
+          onGroupsChanged={() => {
+            void refreshGroups();
+            void refreshFriends();
           }}
         />
       )}

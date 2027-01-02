@@ -105,6 +105,8 @@ const COL_USER_REQUESTS = 'vaultUserRequests';
 const COL_NOTIFICATIONS = 'vaultNotifications';
 const COL_FRIENDSHIPS = 'vaultFriendships';
 const COL_DIRECT_MESSAGES = 'vaultDirectMessages';
+const COL_GROUPS = 'vaultGroups';
+const COL_GROUP_MESSAGES = 'vaultGroupMessages';
 const COL_TELEMETRY = 'telemetry'; // Subcollection under vaultUsers/{userId}/telemetry (no composite index needed)
 
 const SESSION_COOKIE = 'kv_session';
@@ -274,6 +276,14 @@ interface NotificationRecord {
   targetUsername?: string;
   linkedRequestId?: string;
   friendRequestId?: string;
+  groupInviteId?: string;
+  groupInfo?: {
+    id: string;
+    name: string;
+    description?: string;
+    avatarUrl?: string;
+    memberCount: number;
+  };
   fromUser?: {
     id: string;
     name: string;
@@ -358,6 +368,7 @@ interface FriendshipRecord {
   requesterId: string;
   recipientId: string;
   status: 'pending' | 'accepted';
+  blockedBy?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -374,8 +385,38 @@ interface DirectMessageRecord {
   replyToSenderName?: string;
   replyToHasImage?: boolean;
   reactions: Record<string, string[]>;
+  deletedFor?: string[];
   createdAt: string;
   readAt: string | null;
+}
+
+interface GroupRecord {
+  id: string;
+  name: string;
+  description: string;
+  avatarUrl: string;
+  creatorId: string;
+  memberIds: string[];
+  pendingInviteIds: string[];
+  memberTempIds: Record<string, string>;
+  readByUserAt?: Record<string, string>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface GroupMessageRecord {
+  id: string;
+  groupId: string;
+  senderId: string;
+  textEnc: string; // AES-256-GCM encrypted message body
+  imageUrl: string;
+  replyToId?: string;
+  replyToTextEnc?: string;
+  replyToSenderLabel?: string;
+  replyToHasImage?: boolean;
+  reactions: Record<string, string[]>;
+  deletedFor?: string[];
+  createdAt: string;
 }
 
 interface VaultStore {
@@ -388,6 +429,8 @@ interface VaultStore {
   notifications: NotificationRecord[];
   friendships: FriendshipRecord[];
   directMessages: DirectMessageRecord[];
+  groups: GroupRecord[];
+  groupMessages: GroupMessageRecord[];
   telemetry: TelemetryRecord[];
   signupRequests: SignupRequestRecord[];
   sessions: SessionRecord[];
@@ -418,6 +461,8 @@ function createInitialStore(): VaultStore {
     notifications: [],
     friendships: [],
     directMessages: [],
+    groups: [],
+    groupMessages: [],
     telemetry: [],
     signupRequests: [],
     sessions: [],
@@ -449,6 +494,8 @@ function loadLocalStore(): VaultStore {
         notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
         friendships: Array.isArray(parsed.friendships) ? parsed.friendships : [],
         directMessages: Array.isArray(parsed.directMessages) ? parsed.directMessages : [],
+        groups: Array.isArray(parsed.groups) ? parsed.groups : [],
+        groupMessages: Array.isArray(parsed.groupMessages) ? parsed.groupMessages : [],
         telemetry: Array.isArray(parsed.telemetry) ? parsed.telemetry : [],
         signupRequests: Array.isArray(parsed.signupRequests) ? parsed.signupRequests : [],
         sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
@@ -1044,6 +1091,136 @@ function serializeDm(m: DirectMessageRecord) {
     reactions: m.reactions || {},
     createdAt: m.createdAt,
     readAt: m.readAt || null,
+  };
+}
+
+function maskDisplayName(raw: string): string {
+  const clean = (raw || '').trim();
+  if (!clean) return 'M***';
+  if (clean.length === 1) return `${clean}*`;
+  if (clean.length === 2) return `${clean[0]}*`;
+  const stars = '*'.repeat(Math.min(5, Math.max(3, clean.length - 2)));
+  return `${clean[0]}${stars}${clean[clean.length - 1]}`;
+}
+
+function maskUsername(raw: string): string {
+  const clean = (raw || '').trim().replace(/^@+/, '').toLowerCase();
+  if (!clean) return '@***';
+  if (clean.length <= 2) return `@${clean[0]}*`;
+  const stars = '*'.repeat(Math.min(5, Math.max(3, clean.length - 2)));
+  return `@${clean[0]}${stars}${clean[clean.length - 1]}`;
+}
+
+function assignGroupTempId(existingMap: Record<string, string>, userName: string): string {
+  const letters = (userName || '').replace(/[^a-zA-Z]/g, '');
+  const base =
+    letters.length >= 2
+      ? `${letters[0].toUpperCase()}${letters[1].toLowerCase()}`
+      : letters.length === 1
+        ? `${letters[0].toUpperCase()}x`
+        : 'Mb';
+  const taken = new Set(Object.values(existingMap || {}).map((v) => v.toLowerCase()));
+  for (let i = 1; i < 1000; i++) {
+    const candidate = `${base}${i}`;
+    if (!taken.has(candidate.toLowerCase())) return candidate;
+  }
+  return `${base}${Math.floor(100 + Math.random() * 899)}`;
+}
+
+async function listGroups(): Promise<GroupRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_GROUPS).get();
+    return snap.docs.map((d) => d.data() as GroupRecord);
+  }
+  return localStore!.groups || [];
+}
+
+async function getGroupById(id: string): Promise<GroupRecord | null> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_GROUPS).doc(id).get();
+    return snap.exists ? (snap.data() as GroupRecord) : null;
+  }
+  return (localStore!.groups || []).find((g) => g.id === id) || null;
+}
+
+async function saveGroup(record: GroupRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_GROUPS).doc(record.id).set(record);
+    return;
+  }
+  if (!localStore!.groups) localStore!.groups = [];
+  const idx = localStore!.groups.findIndex((g) => g.id === record.id);
+  if (idx >= 0) localStore!.groups[idx] = record;
+  else localStore!.groups.push(record);
+  saveLocalStore(localStore!);
+}
+
+async function removeGroup(id: string): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_GROUPS).doc(id).delete();
+    return;
+  }
+  localStore!.groups = (localStore!.groups || []).filter((g) => g.id !== id);
+  saveLocalStore(localStore!);
+}
+
+async function listGroupMessages(groupId: string, limitCount = 150): Promise<GroupMessageRecord[]> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_GROUP_MESSAGES).where('groupId', '==', groupId).get();
+    return snap.docs
+      .map((d) => d.data() as GroupMessageRecord)
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+      .slice(-limitCount);
+  }
+  return (localStore!.groupMessages || [])
+    .filter((m) => m.groupId === groupId)
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+    .slice(-limitCount);
+}
+
+async function getGroupMessageById(id: string): Promise<GroupMessageRecord | null> {
+  if (firestoreDb) {
+    const snap = await firestoreDb.collection(COL_GROUP_MESSAGES).doc(id).get();
+    return snap.exists ? (snap.data() as GroupMessageRecord) : null;
+  }
+  return (localStore!.groupMessages || []).find((m) => m.id === id) || null;
+}
+
+async function saveGroupMessage(record: GroupMessageRecord): Promise<void> {
+  if (firestoreDb) {
+    await firestoreDb.collection(COL_GROUP_MESSAGES).doc(record.id).set(record);
+    return;
+  }
+  if (!localStore!.groupMessages) localStore!.groupMessages = [];
+  const idx = localStore!.groupMessages.findIndex((m) => m.id === record.id);
+  if (idx >= 0) localStore!.groupMessages[idx] = record;
+  else localStore!.groupMessages.push(record);
+  saveLocalStore(localStore!);
+}
+
+function serializeGroupMessage(
+  m: GroupMessageRecord,
+  group: GroupRecord,
+  usersById: Map<string, UserRecord>
+) {
+  const sender = usersById.get(m.senderId);
+  const senderTempId = group.memberTempIds?.[m.senderId] || 'Mb0';
+  const senderMaskedName = sender ? maskDisplayName(sender.name) : 'M***';
+  return {
+    id: m.id,
+    groupId: m.groupId,
+    senderId: m.senderId,
+    senderTempId,
+    senderMaskedName,
+    senderAvatarColor: sender?.avatarColor || '#CFA35B',
+    text: decryptDmText(m.textEnc),
+    imageUrl: m.imageUrl || '',
+    replyToId: m.replyToId || '',
+    replyToText: decryptDmText(m.replyToTextEnc),
+    replyToSenderLabel: m.replyToSenderLabel || '',
+    replyToHasImage: Boolean(m.replyToHasImage),
+    reactions: m.reactions || {},
+    createdAt: m.createdAt,
   };
 }
 
@@ -4446,6 +4623,8 @@ app.get(
           targetUsername: n.targetUsername || '',
           linkedRequestId: n.linkedRequestId || '',
           friendRequestId: n.friendRequestId || '',
+          groupInviteId: n.groupInviteId || '',
+          ...(n.groupInfo ? { groupInfo: n.groupInfo } : {}),
           ...(n.fromUser ? { fromUser: n.fromUser } : {}),
           isRead,
           createdBy: n.createdBy,
@@ -4637,12 +4816,15 @@ app.get(
         const friendId = f.requesterId === user.id ? f.recipientId : f.requesterId;
         const fu = allUsers.find((u) => u.id === friendId && u.status === 'active');
         if (!fu) return null;
-        const fromFriend = myIncomingMsgs.filter((m) => m.senderId === fu.id);
+        const fromFriend = myIncomingMsgs.filter(
+          (m) => m.senderId === fu.id && !(m.deletedFor || []).includes(user.id)
+        );
         const unreadCount = fromFriend.filter((m) => !m.readAt).length;
         const lastMessageAt = fromFriend.reduce<string | null>((latest, m) => {
           if (!latest || new Date(m.createdAt).getTime() > new Date(latest).getTime()) return m.createdAt;
           return latest;
         }, null);
+        const blockedBy = Array.isArray(f.blockedBy) ? f.blockedBy : [];
         return {
           id: fu.id,
           name: fu.name,
@@ -4653,6 +4835,8 @@ app.get(
           avatarColor: fu.avatarColor || '#CFA35B',
           description: fu.descriptionPublic !== false ? fu.greetingNote || '' : '',
           isOnline: computeIsUserOnline(fu),
+          blockedByMe: blockedBy.includes(user.id),
+          blockedMe: blockedBy.includes(friendId),
           unreadCount,
           lastMessageAt,
         };
@@ -4855,6 +5039,34 @@ app.post(
   })
 );
 
+app.post(
+  '/api/friends/:friendId/block',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Only VIP members can block users.' });
+      return;
+    }
+    const friendId = req.params.friendId.trim();
+    const pairKey = makePairKey(user.id, friendId);
+    const fr = (await listFriendships()).find((f) => f.pairKey === pairKey && f.status === 'accepted');
+    if (!fr) {
+      res.status(404).json({ error: 'Friendship not found.' });
+      return;
+    }
+    const blocked = Boolean(req.body?.blocked);
+    const current = Array.isArray(fr.blockedBy) ? [...fr.blockedBy] : [];
+    const next = blocked
+      ? Array.from(new Set([...current, user.id]))
+      : current.filter((id) => id !== user.id);
+    fr.blockedBy = next;
+    fr.updatedAt = new Date().toISOString();
+    await saveFriendship(fr);
+    res.json({ ok: true, blockedByMe: next.includes(user.id) });
+  })
+);
+
 app.get(
   '/api/dm/:friendId',
   requireAuth,
@@ -4871,18 +5083,19 @@ app.get(
       res.status(403).json({ error: 'You can only message accepted friends.' });
       return;
     }
-    const msgs = await listDirectMessagesForPair(pairKey, 150);
+    const allMsgs = await listDirectMessagesForPair(pairKey, 180);
+    const visibleMsgs = allMsgs.filter((m) => !(m.deletedFor || []).includes(user.id));
     // Mark incoming messages as read
     const nowIso = new Date().toISOString();
     const readUpdates: Promise<unknown>[] = [];
-    for (const m of msgs) {
+    for (const m of visibleMsgs) {
       if (m.recipientId === user.id && !m.readAt) {
         m.readAt = nowIso;
         readUpdates.push(saveDirectMessage(m));
       }
     }
     if (readUpdates.length > 0) await Promise.all(readUpdates);
-    res.json({ messages: msgs.map(serializeDm) });
+    res.json({ messages: visibleMsgs.map(serializeDm) });
   })
 );
 
@@ -4902,6 +5115,16 @@ app.post(
       res.status(403).json({ error: 'You can only message accepted friends.' });
       return;
     }
+    const blockedBy = Array.isArray(fr.blockedBy) ? fr.blockedBy : [];
+    if (blockedBy.includes(user.id)) {
+      res.status(403).json({ error: 'You blocked this user. Tap their profile to unblock before messaging.' });
+      return;
+    }
+    if (blockedBy.includes(friendId)) {
+      res.status(403).json({ error: 'Message could not be delivered. This user is not accepting messages from you.' });
+      return;
+    }
+
     const textBody = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 2000) : '';
     const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
     const replyToId = typeof req.body?.replyToId === 'string' ? req.body.replyToId.trim() : '';
@@ -4943,12 +5166,54 @@ app.post(
         ? { replyToId, replyToTextEnc, replyToSenderName, replyToHasImage }
         : {}),
       reactions: {},
+      deletedFor: [],
       createdAt: new Date().toISOString(),
       readAt: null,
     };
 
     await saveDirectMessage(record);
     res.status(201).json({ ok: true, message: serializeDm(record) });
+  })
+);
+
+app.post(
+  '/api/dm/:friendId/delete',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const friendId = req.params.friendId.trim();
+    const pairKey = makePairKey(user.id, friendId);
+    const fr = (await listFriendships()).find((f) => f.pairKey === pairKey && f.status === 'accepted');
+    if (!fr) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const mode = req.body?.mode === 'all' ? 'all' : req.body?.mode === 'selected' ? 'selected' : '';
+    if (!mode) {
+      res.status(400).json({ error: 'Invalid delete mode.' });
+      return;
+    }
+    const selectedSet = new Set<string>(
+      Array.isArray(req.body?.messageIds)
+        ? req.body.messageIds.filter((x: unknown): x is string => typeof x === 'string')
+        : []
+    );
+    const allMsgs = await listDirectMessagesForPair(pairKey, 300);
+    const targets = allMsgs.filter((m) => {
+      if ((m.deletedFor || []).includes(user.id)) return false;
+      return mode === 'all' ? true : selectedSet.has(m.id);
+    });
+    await Promise.all(
+      targets.map((m) => {
+        m.deletedFor = Array.from(new Set([...(m.deletedFor || []), user.id]));
+        return saveDirectMessage(m);
+      })
+    );
+    res.json({ ok: true, deletedCount: targets.length });
   })
 );
 
@@ -4993,6 +5258,584 @@ app.post(
     msg.reactions = reactions;
     await saveDirectMessage(msg);
     res.json({ ok: true, message: serializeDm(msg) });
+  })
+);
+
+// ======================== MASKED GROUPS & GROUP CHAT ========================
+
+function buildGroupSummary(
+  g: GroupRecord,
+  currentUserId: string,
+  allUsers: UserRecord[],
+  allFriendships: FriendshipRecord[],
+  messages: GroupMessageRecord[]
+) {
+  const usersById = new Map(allUsers.map((u) => [u.id, u]));
+  const activeMembers = g.memberIds
+    .map((mid) => usersById.get(mid))
+    .filter((u): u is UserRecord => Boolean(u && u.status === 'active'));
+
+  const members = activeMembers.map((u) => {
+    let relation: 'self' | 'none' | 'friends' | 'outgoing' | 'incoming' = 'none';
+    let friendshipId: string | undefined;
+    if (u.id === currentUserId) {
+      relation = 'self';
+    } else {
+      const pairKey = makePairKey(currentUserId, u.id);
+      const rel = allFriendships.find((f) => f.pairKey === pairKey);
+      if (rel) {
+        friendshipId = rel.id;
+        if (rel.status === 'accepted') relation = 'friends';
+        else if (rel.requesterId === currentUserId) relation = 'outgoing';
+        else relation = 'incoming';
+      }
+    }
+    return {
+      userId: u.id,
+      tempId: g.memberTempIds?.[u.id] || 'Mb0',
+      maskedName: maskDisplayName(u.name),
+      maskedUsername: maskUsername(u.username),
+      avatarUrl: u.avatarUrl || '',
+      avatarColor: u.avatarColor || '#CFA35B',
+      isOnline: computeIsUserOnline(u),
+      isCreator: u.id === g.creatorId,
+      isMe: u.id === currentUserId,
+      relation,
+      ...(friendshipId ? { friendshipId } : {}),
+    };
+  });
+
+  const collageAvatars = activeMembers.slice(0, 4).map((u) => ({
+    url: u.avatarUrl || '',
+    color: u.avatarColor || '#CFA35B',
+    name: maskDisplayName(u.name),
+  }));
+
+  const visibleMsgs = messages.filter((m) => !(m.deletedFor || []).includes(currentUserId));
+  const lastReadAt = g.readByUserAt?.[currentUserId]
+    ? new Date(g.readByUserAt[currentUserId]).getTime()
+    : 0;
+  const unreadCount = visibleMsgs.filter(
+    (m) => m.senderId !== currentUserId && new Date(m.createdAt).getTime() > lastReadAt
+  ).length;
+  const lastMessageAt =
+    visibleMsgs.length > 0 ? visibleMsgs[visibleMsgs.length - 1].createdAt : null;
+
+  return {
+    id: g.id,
+    name: g.name,
+    description: g.description || '',
+    avatarUrl: g.avatarUrl || '',
+    creatorId: g.creatorId,
+    memberCount: members.length,
+    collageAvatars,
+    members,
+    unreadCount,
+    lastMessageAt,
+    createdAt: g.createdAt,
+  };
+}
+
+app.get(
+  '/api/groups',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.json({ groups: [] });
+      return;
+    }
+    const [allGroups, allUsers, allFriendships] = await Promise.all([
+      listGroups(),
+      listUsers(),
+      listFriendships(),
+    ]);
+    const mine = allGroups.filter((g) => g.memberIds.includes(user.id));
+    const summaries = await Promise.all(
+      mine.map(async (g) => {
+        const msgs = await listGroupMessages(g.id, 120);
+        return buildGroupSummary(g, user.id, allUsers, allFriendships, msgs);
+      })
+    );
+    summaries.sort((a, b) => {
+      if (a.unreadCount !== b.unreadCount) return b.unreadCount - a.unreadCount;
+      const ta = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : new Date(a.createdAt).getTime();
+      const tb = b.lastMessageAt ? new Date(b.lastMessageAt).getTime() : new Date(b.createdAt).getTime();
+      return tb - ta;
+    });
+    res.json({ groups: summaries });
+  })
+);
+
+app.post(
+  '/api/groups',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Only VIP members can create groups.' });
+      return;
+    }
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 60) : '';
+    const description =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 160) : '';
+    const avatarUrl = typeof req.body?.avatarUrl === 'string' ? req.body.avatarUrl.trim() : '';
+    const inviteUserIds: string[] = Array.isArray(req.body?.inviteUserIds)
+      ? Array.from(
+          new Set<string>(
+            req.body.inviteUserIds.filter(
+              (x: unknown): x is string => typeof x === 'string' && x.trim().length > 0 && x !== user.id
+            )
+          )
+        ).slice(0, 30)
+      : [];
+
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Group name must be at least 2 characters.' });
+      return;
+    }
+    if (avatarUrl && !isSafeChatImageUrl(avatarUrl)) {
+      res.status(400).json({ error: 'Group photo must be a compressed PNG/JPG/WebP image under 350 KB.' });
+      return;
+    }
+
+    const [allUsers, allFriendships] = await Promise.all([listUsers(), listFriendships()]);
+    const usersById = new Map(allUsers.map((u) => [u.id, u]));
+    const validInvites = inviteUserIds.filter((id) => {
+      const target = usersById.get(id);
+      return target && target.status === 'active';
+    });
+
+    const nowIso = new Date().toISOString();
+    const memberTempIds: Record<string, string> = {};
+    memberTempIds[user.id] = assignGroupTempId(memberTempIds, user.name);
+
+    const group: GroupRecord = {
+      id: crypto.randomUUID(),
+      name,
+      description,
+      avatarUrl,
+      creatorId: user.id,
+      memberIds: [user.id],
+      pendingInviteIds: validInvites,
+      memberTempIds,
+      readByUserAt: { [user.id]: nowIso },
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const tasks: Promise<unknown>[] = [
+      saveGroup(group),
+      addActivity('user', user.name, `Created group "${name}" (${validInvites.length} invited).`),
+    ];
+
+    for (const targetId of validInvites) {
+      const targetUser = usersById.get(targetId)!;
+      tasks.push(
+        saveNotification({
+          id: crypto.randomUUID(),
+          title: `Group Invite: ${name}`,
+          message: `${user.name} (@${user.username}) invited you to join "${name}".`,
+          html: '',
+          targetMode: 'only_selected',
+          targetUserIds: [targetId],
+          targetUsername: targetUser.username,
+          groupInviteId: group.id,
+          groupInfo: {
+            id: group.id,
+            name,
+            description,
+            avatarUrl,
+            memberCount: group.memberIds.length,
+          },
+          fromUser: {
+            id: user.id,
+            name: user.name,
+            username: user.username,
+            avatarUrl: user.avatarUrl || '',
+            avatarHtml: user.avatarHtml || '',
+            avatarFrameHtml: user.avatarFrameHtml || '',
+            avatarColor: user.avatarColor || '#CFA35B',
+          },
+          readByUserIds: [],
+          createdBy: user.name,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+      );
+    }
+
+    await Promise.all(tasks);
+    res.status(201).json({
+      ok: true,
+      group: buildGroupSummary(group, user.id, allUsers, allFriendships, []),
+    });
+  })
+);
+
+app.post(
+  '/api/groups/:groupId/invite',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const group = await getGroupById(req.params.groupId.trim());
+    if (!group || !group.memberIds.includes(user.id)) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    const targetUserId = typeof req.body?.targetUserId === 'string' ? req.body.targetUserId.trim() : '';
+    const targetUser = await getUserById(targetUserId);
+    if (!targetUser || targetUser.status !== 'active') {
+      res.status(404).json({ error: 'Member not found.' });
+      return;
+    }
+    if (group.memberIds.includes(targetUserId)) {
+      res.json({ ok: true, status: 'already_member' });
+      return;
+    }
+    if (group.pendingInviteIds.includes(targetUserId)) {
+      res.json({ ok: true, status: 'already_invited' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    group.pendingInviteIds = [...group.pendingInviteIds, targetUserId];
+    group.updatedAt = nowIso;
+    await Promise.all([
+      saveGroup(group),
+      saveNotification({
+        id: crypto.randomUUID(),
+        title: `Group Invite: ${group.name}`,
+        message: `${user.name} (@${user.username}) invited you to join "${group.name}".`,
+        html: '',
+        targetMode: 'only_selected',
+        targetUserIds: [targetUserId],
+        targetUsername: targetUser.username,
+        groupInviteId: group.id,
+        groupInfo: {
+          id: group.id,
+          name: group.name,
+          description: group.description,
+          avatarUrl: group.avatarUrl,
+          memberCount: group.memberIds.length,
+        },
+        fromUser: {
+          id: user.id,
+          name: user.name,
+          username: user.username,
+          avatarUrl: user.avatarUrl || '',
+          avatarHtml: user.avatarHtml || '',
+          avatarFrameHtml: user.avatarFrameHtml || '',
+          avatarColor: user.avatarColor || '#CFA35B',
+        },
+        readByUserIds: [],
+        createdBy: user.name,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }),
+    ]);
+    res.json({ ok: true, status: 'invited' });
+  })
+);
+
+app.post(
+  '/api/groups/:groupId/respond',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const groupId = req.params.groupId.trim();
+    const action = req.body?.action === 'accept' ? 'accept' : req.body?.action === 'decline' ? 'decline' : '';
+    if (!action) {
+      res.status(400).json({ error: 'Invalid invite action.' });
+      return;
+    }
+    const group = await getGroupById(groupId);
+    const allNotifs = await listNotifications();
+    const myInviteNotifs = allNotifs.filter(
+      (n) => n.groupInviteId === groupId && (n.targetUserIds || []).includes(user.id)
+    );
+    if (!group) {
+      await Promise.all(myInviteNotifs.map((n) => removeNotification(n.id)));
+      res.status(404).json({ error: 'Group no longer exists.' });
+      return;
+    }
+    group.pendingInviteIds = (group.pendingInviteIds || []).filter((id) => id !== user.id);
+    const nowIso = new Date().toISOString();
+    group.updatedAt = nowIso;
+
+    if (action === 'accept') {
+      if (!group.memberIds.includes(user.id)) {
+        group.memberIds = [...group.memberIds, user.id];
+      }
+      if (!group.memberTempIds) group.memberTempIds = {};
+      if (!group.memberTempIds[user.id]) {
+        group.memberTempIds[user.id] = assignGroupTempId(group.memberTempIds, user.name);
+      }
+      if (!group.readByUserAt) group.readByUserAt = {};
+      group.readByUserAt[user.id] = nowIso;
+      await Promise.all([
+        saveGroup(group),
+        ...myInviteNotifs.map((n) => removeNotification(n.id)),
+      ]);
+      res.json({ ok: true, status: 'accepted' });
+      return;
+    }
+
+    await Promise.all([
+      saveGroup(group),
+      ...myInviteNotifs.map((n) => removeNotification(n.id)),
+    ]);
+    res.json({ ok: true, status: 'declined' });
+  })
+);
+
+app.post(
+  '/api/groups/:groupId/leave',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const group = await getGroupById(req.params.groupId.trim());
+    if (!group || !group.memberIds.includes(user.id)) {
+      res.status(404).json({ error: 'Group not found.' });
+      return;
+    }
+    group.memberIds = group.memberIds.filter((id) => id !== user.id);
+    if (group.readByUserAt) delete group.readByUserAt[user.id];
+    group.updatedAt = new Date().toISOString();
+    if (group.memberIds.length === 0) {
+      await removeGroup(group.id);
+    } else {
+      await saveGroup(group);
+    }
+    res.json({ ok: true });
+  })
+);
+
+app.get(
+  '/api/groups/:groupId/messages',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const group = await getGroupById(req.params.groupId.trim());
+    if (!group || !group.memberIds.includes(user.id)) {
+      res.status(403).json({ error: 'You are not a member of this group.' });
+      return;
+    }
+    const [allMsgs, allUsers] = await Promise.all([listGroupMessages(group.id, 180), listUsers()]);
+    const visible = allMsgs.filter((m) => !(m.deletedFor || []).includes(user.id));
+    const usersById = new Map(allUsers.map((u) => [u.id, u]));
+    const nowIso = new Date().toISOString();
+    const lastRead = group.readByUserAt?.[user.id] ? new Date(group.readByUserAt[user.id]).getTime() : 0;
+    const hasNew = visible.some(
+      (m) => m.senderId !== user.id && new Date(m.createdAt).getTime() > lastRead
+    );
+    if (hasNew) {
+      group.readByUserAt = { ...(group.readByUserAt || {}), [user.id]: nowIso };
+      await saveGroup(group);
+    }
+    res.json({ messages: visible.map((m) => serializeGroupMessage(m, group, usersById)) });
+  })
+);
+
+app.post(
+  '/api/groups/:groupId/messages',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const group = await getGroupById(req.params.groupId.trim());
+    if (!group || !group.memberIds.includes(user.id)) {
+      res.status(403).json({ error: 'You are not a member of this group.' });
+      return;
+    }
+    const textBody = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 2000) : '';
+    const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
+    const replyToId = typeof req.body?.replyToId === 'string' ? req.body.replyToId.trim() : '';
+
+    if (!textBody && !imageUrl) {
+      res.status(400).json({ error: 'Message cannot be empty.' });
+      return;
+    }
+    if (imageUrl && !isSafeChatImageUrl(imageUrl)) {
+      res.status(400).json({ error: 'Photo must be a compressed PNG/JPG/WebP image under 350 KB.' });
+      return;
+    }
+
+    const allUsers = await listUsers();
+    const usersById = new Map(allUsers.map((u) => [u.id, u]));
+
+    let replyToTextEnc = '';
+    let replyToSenderLabel = '';
+    let replyToHasImage = false;
+    if (replyToId) {
+      const targetMsg = await getGroupMessageById(replyToId);
+      if (targetMsg && targetMsg.groupId === group.id) {
+        replyToTextEnc = targetMsg.textEnc || '';
+        replyToHasImage = Boolean(targetMsg.imageUrl);
+        const tSender = usersById.get(targetMsg.senderId);
+        const tCode = group.memberTempIds?.[targetMsg.senderId] || 'Mb0';
+        replyToSenderLabel = tSender ? `${maskDisplayName(tSender.name)} (@${tCode})` : `@${tCode}`;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const record: GroupMessageRecord = {
+      id: crypto.randomUUID(),
+      groupId: group.id,
+      senderId: user.id,
+      textEnc: encryptDmText(textBody),
+      imageUrl,
+      ...(replyToId && (replyToTextEnc || replyToHasImage)
+        ? { replyToId, replyToTextEnc, replyToSenderLabel, replyToHasImage }
+        : {}),
+      reactions: {},
+      deletedFor: [],
+      createdAt: nowIso,
+    };
+
+    group.readByUserAt = { ...(group.readByUserAt || {}), [user.id]: nowIso };
+    group.updatedAt = nowIso;
+
+    const tasks: Promise<unknown>[] = [saveGroupMessage(record), saveGroup(group)];
+
+    // Send Bell notification for @all or @<tempId> mentions
+    if (textBody) {
+      const lowerText = textBody.toLowerCase();
+      const myCode = group.memberTempIds?.[user.id] || 'Mb0';
+      const mentionTargets = new Set<string>();
+      if (/(?:^|\s)@all\b/i.test(textBody)) {
+        for (const mid of group.memberIds) {
+          if (mid !== user.id) mentionTargets.add(mid);
+        }
+      } else {
+        for (const mid of group.memberIds) {
+          if (mid === user.id) continue;
+          const code = (group.memberTempIds?.[mid] || '').toLowerCase();
+          if (code && new RegExp(`(?:^|\\s)@${code}\\b`, 'i').test(lowerText)) {
+            mentionTargets.add(mid);
+          }
+        }
+      }
+      for (const tid of mentionTargets) {
+        const tUser = usersById.get(tid);
+        if (!tUser) continue;
+        tasks.push(
+          saveNotification({
+            id: crypto.randomUUID(),
+            title: `Mentioned in ${group.name}`,
+            message: `@${myCode} mentioned you: "${textBody.slice(0, 90)}"`,
+            html: '',
+            targetMode: 'only_selected',
+            targetUserIds: [tid],
+            targetUsername: tUser.username,
+            readByUserIds: [],
+            createdBy: group.name,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          })
+        );
+      }
+    }
+
+    await Promise.all(tasks);
+    res.status(201).json({ ok: true, message: serializeGroupMessage(record, group, usersById) });
+  })
+);
+
+app.post(
+  '/api/groups/:groupId/messages/delete',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const group = await getGroupById(req.params.groupId.trim());
+    if (!group || !group.memberIds.includes(user.id)) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const mode = req.body?.mode === 'all' ? 'all' : req.body?.mode === 'selected' ? 'selected' : '';
+    if (!mode) {
+      res.status(400).json({ error: 'Invalid delete mode.' });
+      return;
+    }
+    const selectedSet = new Set<string>(
+      Array.isArray(req.body?.messageIds)
+        ? req.body.messageIds.filter((x: unknown): x is string => typeof x === 'string')
+        : []
+    );
+    const allMsgs = await listGroupMessages(group.id, 300);
+    const targets = allMsgs.filter((m) => {
+      if ((m.deletedFor || []).includes(user.id)) return false;
+      return mode === 'all' ? true : selectedSet.has(m.id);
+    });
+    await Promise.all(
+      targets.map((m) => {
+        m.deletedFor = Array.from(new Set([...(m.deletedFor || []), user.id]));
+        return saveGroupMessage(m);
+      })
+    );
+    res.json({ ok: true, deletedCount: targets.length });
+  })
+);
+
+app.post(
+  '/api/groups/:groupId/messages/:messageId/react',
+  requireAuth,
+  wrap(async (req, res) => {
+    const { session, user } = getReqAuth(req);
+    if (session.role !== 'user' || !user) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const group = await getGroupById(req.params.groupId.trim());
+    if (!group || !group.memberIds.includes(user.id)) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const emoji = typeof req.body?.emoji === 'string' ? req.body.emoji.trim().slice(0, 12) : '';
+    if (!emoji) {
+      res.status(400).json({ error: 'Emoji required.' });
+      return;
+    }
+    const msg = await getGroupMessageById(req.params.messageId.trim());
+    if (!msg || msg.groupId !== group.id) {
+      res.status(404).json({ error: 'Message not found.' });
+      return;
+    }
+    const reactions = { ...(msg.reactions || {}) };
+    const list = Array.isArray(reactions[emoji]) ? [...reactions[emoji]] : [];
+    const idx = list.indexOf(user.id);
+    if (idx >= 0) list.splice(idx, 1);
+    else list.push(user.id);
+    if (list.length > 0) reactions[emoji] = list;
+    else delete reactions[emoji];
+
+    msg.reactions = reactions;
+    await saveGroupMessage(msg);
+    const allUsers = await listUsers();
+    const usersById = new Map(allUsers.map((u) => [u.id, u]));
+    res.json({ ok: true, message: serializeGroupMessage(msg, group, usersById) });
   })
 );
 

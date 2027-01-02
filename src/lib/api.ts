@@ -5,6 +5,8 @@ import type {
   FileAccessMode,
   FriendSearchResult,
   FriendSummary,
+  GroupMessageItem,
+  GroupSummary,
   NotificationItem,
   PublicVaultConfig,
   SessionInfo,
@@ -473,6 +475,107 @@ export const api = {
         body: JSON.stringify({ emoji }),
       }
     );
+  },
+
+  setFriendBlock(
+    friendId: string,
+    blocked: boolean
+  ): Promise<{ ok: boolean; blockedByMe: boolean }> {
+    return requestJson(`/api/friends/${encodeURIComponent(friendId)}/block`, {
+      method: 'POST',
+      body: JSON.stringify({ blocked }),
+    });
+  },
+
+  deleteDirectMessages(
+    friendId: string,
+    payload: { mode: 'all' | 'selected'; messageIds?: string[] }
+  ): Promise<{ ok: boolean; deletedCount: number }> {
+    return requestJson(`/api/dm/${encodeURIComponent(friendId)}/delete`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Groups & Group Chat
+  getGroups(): Promise<{ groups: GroupSummary[] }> {
+    return requestJson('/api/groups');
+  },
+
+  createGroup(payload: {
+    name: string;
+    description?: string;
+    avatarUrl?: string;
+    inviteUserIds: string[];
+  }): Promise<{ ok: boolean; group: GroupSummary }> {
+    return requestJson('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  respondGroupInvite(
+    groupId: string,
+    action: 'accept' | 'decline'
+  ): Promise<{ ok: boolean; status: string }> {
+    return requestJson(`/api/groups/${encodeURIComponent(groupId)}/respond`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    });
+  },
+
+  leaveGroup(groupId: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/groups/${encodeURIComponent(groupId)}/leave`, {
+      method: 'POST',
+    });
+  },
+
+  inviteGroupMember(
+    groupId: string,
+    targetUserId: string
+  ): Promise<{ ok: boolean; status: string }> {
+    return requestJson(`/api/groups/${encodeURIComponent(groupId)}/invite`, {
+      method: 'POST',
+      body: JSON.stringify({ targetUserId }),
+    });
+  },
+
+  getGroupMessages(groupId: string): Promise<{ messages: GroupMessageItem[] }> {
+    return requestJson(`/api/groups/${encodeURIComponent(groupId)}/messages`);
+  },
+
+  sendGroupMessage(
+    groupId: string,
+    payload: { text?: string; imageUrl?: string; replyToId?: string }
+  ): Promise<{ ok: boolean; message: GroupMessageItem }> {
+    return requestJson(`/api/groups/${encodeURIComponent(groupId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  reactGroupMessage(
+    groupId: string,
+    messageId: string,
+    emoji: string
+  ): Promise<{ ok: boolean; message: GroupMessageItem }> {
+    return requestJson(
+      `/api/groups/${encodeURIComponent(groupId)}/messages/${encodeURIComponent(messageId)}/react`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ emoji }),
+      }
+    );
+  },
+
+  deleteGroupMessages(
+    groupId: string,
+    payload: { mode: 'all' | 'selected'; messageIds?: string[] }
+  ): Promise<{ ok: boolean; deletedCount: number }> {
+    return requestJson(`/api/groups/${encodeURIComponent(groupId)}/messages/delete`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };
 

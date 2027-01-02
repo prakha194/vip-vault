@@ -209,6 +209,14 @@ export interface NotificationItem {
   targetUsername?: string;
   linkedRequestId?: string;
   friendRequestId?: string;
+  groupInviteId?: string;
+  groupInfo?: {
+    id: string;
+    name: string;
+    description?: string;
+    avatarUrl?: string;
+    memberCount: number;
+  };
   fromUser?: {
     id: string;
     name: string;
@@ -235,6 +243,8 @@ export interface FriendSummary {
   avatarColor: string;
   description?: string;
   isOnline: boolean;
+  blockedByMe?: boolean;
+  blockedMe?: boolean;
   unreadCount: number;
   lastMessageAt?: string | null;
 }
@@ -266,6 +276,51 @@ export interface DirectMessageItem {
   reactions: Record<string, string[]>;
   createdAt: string;
   readAt: string | null;
+}
+
+export interface GroupMemberSummary {
+  userId: string;
+  tempId: string;
+  maskedName: string;
+  maskedUsername: string;
+  avatarUrl: string;
+  avatarColor: string;
+  isOnline: boolean;
+  isCreator: boolean;
+  isMe: boolean;
+  relation: 'self' | 'none' | 'friends' | 'outgoing' | 'incoming';
+  friendshipId?: string;
+}
+
+export interface GroupSummary {
+  id: string;
+  name: string;
+  description: string;
+  avatarUrl: string;
+  creatorId: string;
+  memberCount: number;
+  collageAvatars: { url: string; color: string; name: string }[];
+  members: GroupMemberSummary[];
+  unreadCount: number;
+  lastMessageAt?: string | null;
+  createdAt: string;
+}
+
+export interface GroupMessageItem {
+  id: string;
+  groupId: string;
+  senderId: string;
+  senderTempId: string;
+  senderMaskedName: string;
+  senderAvatarColor: string;
+  text: string;
+  imageUrl: string;
+  replyToId?: string;
+  replyToText?: string;
+  replyToSenderLabel?: string;
+  replyToHasImage?: boolean;
+  reactions: Record<string, string[]>;
+  createdAt: string;
 }
 
 export type TelemetryEventType =
