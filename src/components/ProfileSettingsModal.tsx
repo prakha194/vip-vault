@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
-import { Check, Copy, Eye, EyeOff, KeyRound, LogOut, Trash2, Upload, User, X } from 'lucide-react';
+import { Check, Copy, Eye, EyeOff, Globe, KeyRound, Lock, LogOut, Trash2, Upload, User, X } from 'lucide-react';
 import { api, formatRemainingTime, getInitials } from '../lib/api';
 import { compressAvatarImage } from '../lib/image';
 import type { AvatarItem, SessionInfo } from '../types';
@@ -33,6 +33,7 @@ export function ProfileSettingsModal({
   const [tab, setTab] = useState<'profile' | 'password'>(initialTab);
   const [name, setName] = useState(session.name);
   const [greetingNote, setGreetingNote] = useState(session.greetingNote || '');
+  const [descriptionPublic, setDescriptionPublic] = useState(session.descriptionPublic !== false);
   const [avatarColor, setAvatarColor] = useState(session.avatarColor || '#CFA35B');
   const [avatarUrl, setAvatarUrl] = useState(session.avatarUrl || '');
   const [avatarHtml, setAvatarHtml] = useState(session.avatarHtml || '');
@@ -165,6 +166,7 @@ export function ProfileSettingsModal({
       await api.updateProfile({
         name: name.trim(),
         greetingNote: session.role === 'user' ? greetingNote.trim() : undefined,
+        descriptionPublic: session.role === 'user' ? descriptionPublic : undefined,
         avatarColor: session.role === 'user' ? avatarColor : undefined,
         avatarUrl: session.role === 'user' ? avatarUrl : undefined,
         avatarHtml: session.role === 'user' ? avatarHtml : undefined,
@@ -539,18 +541,53 @@ export function ProfileSettingsModal({
 
               {session.role === 'user' && (
                 <>
-                  <div>
-                    <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
-                      Personal Welcome Note <span className="text-[#6B7280]">(optional)</span>
+                  <div className="space-y-2">
+                    <label className="block text-xs font-medium text-[#CBD2DC]">
+                      Description <span className="text-[#6B7280]">(optional)</span>
                     </label>
                     <input
                       type="text"
                       maxLength={160}
                       value={greetingNote}
                       onChange={(e) => setGreetingNote(e.target.value)}
-                      placeholder="e.g. Builds for Pixel 9 Pro"
+                      placeholder="Write a short bio or note..."
                       className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#4B5563] focus:outline-none focus:border-[#CFA35B]"
                     />
+                    <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[#0B0D11] border border-white/8">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {descriptionPublic ? (
+                          <Globe className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        ) : (
+                          <Lock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-[#E5E7EB]">
+                            {descriptionPublic ? 'Public Description' : 'Private Description'}
+                          </div>
+                          <div className="text-[10px] text-[#9CA3AF] truncate">
+                            {descriptionPublic
+                              ? 'Friends can see this on your chat profile card'
+                              : 'Only visible to you'}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={descriptionPublic}
+                        aria-label="Toggle public description"
+                        onClick={() => setDescriptionPublic((v) => !v)}
+                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors ${
+                          descriptionPublic ? 'bg-emerald-500' : 'bg-[#2C3342]'
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                            descriptionPublic ? 'translate-x-4' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </div>
                   </div>
 
                   <div>

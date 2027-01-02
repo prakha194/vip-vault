@@ -42,6 +42,7 @@ export interface SessionInfo {
   savedAvatars?: string[];
   avatarColor?: string;
   greetingNote?: string;
+  descriptionPublic?: boolean;
   sessionExpiresAt: string;
   sessionStartedAt: string;
   reminderDue: boolean;
@@ -58,6 +59,7 @@ export interface VipUser {
   realIdentity: string;
   note: string;
   greetingNote: string;
+  descriptionPublic?: boolean;
   avatarColor: string;
   avatarUrl: string;
   avatarHtml?: string;
@@ -231,6 +233,7 @@ export interface FriendSummary {
   avatarHtml?: string;
   avatarFrameHtml?: string;
   avatarColor: string;
+  description?: string;
   isOnline: boolean;
   unreadCount: number;
   lastMessageAt?: string | null;
@@ -244,6 +247,7 @@ export interface FriendSearchResult {
   avatarHtml?: string;
   avatarFrameHtml?: string;
   avatarColor: string;
+  description?: string;
   relation: 'none' | 'friends' | 'outgoing' | 'incoming';
   friendshipId?: string;
 }

@@ -121,6 +121,7 @@ export const api = {
     avatarHtml?: string;
     avatarFrameHtml?: string;
     savedAvatars?: string[];
+    descriptionPublic?: boolean;
   }): Promise<{ ok: boolean }> {
     return requestJson('/api/profile', {
       method: 'PUT',

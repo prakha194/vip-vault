@@ -12,7 +12,6 @@ import {
   LogOut,
   Menu,
   MessageSquarePlus,
-  Package,
   Play,
   Plus,
   Search,
@@ -48,7 +47,27 @@ import { AppIcon } from './AppIcon';
 import { AvatarDisplay, SafeHtmlBox } from './AvatarDisplay';
 import { FriendChatModal } from './FriendChatModal';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
+import { ApkAndroidIcon, MoviesClapperIcon } from './RailIcons';
 import { VerifiedBadge } from './VerifiedBadge';
+
+const EMPTY_REMINDER_MAX_PER_DAY = 3;
+const EMPTY_REMINDER_GAP_MS = 2 * 60 * 60 * 1000;
+
+function splitCategoryTokens(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function getTodayKey(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
 
 interface UserPortalProps {
   config: PublicVaultConfig;
@@ -64,6 +83,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
   const [railSection, setRailSection] = useState<'all' | 'apk' | 'media'>('all');
+  const [emptyReminder, setEmptyReminder] = useState<'apk' | 'media' | null>(null);
   const [selectedApk, setSelectedApk] = useState<VaultFile | null>(null);
   const [selectedMedia, setSelectedMedia] = useState<VaultFile | null>(null);
   const [showTrailer, setShowTrailer] = useState(false);
@@ -354,7 +374,8 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
     }
   }
 
-  async function openRequestModal() {
+  async function openRequestModal(presetCategory?: UserRequestCategory) {
+    if (presetCategory) setReqCategory(presetCategory);
     setMenuOpen(false);
     setRequestOpen(true);
     setReqMsg('');
@@ -367,6 +388,51 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
       // ignore
     } finally {
       setMyReqLoading(false);
+    }
+  }
+
+  function maybeShowEmptyReminder(target: 'apk' | 'media') {
+    if (!isVipUser || loading) return;
+    const totalCount =
+      target === 'apk'
+        ? files.filter((f) => (f.fileType || 'apk') === 'apk').length
+        : files.filter((f) => f.fileType === 'movie' || f.fileType === 'series').length;
+    if (totalCount > 0) return;
+
+    const key = `vault_empty_req_reminder_${session.userId}_${getTodayKey()}`;
+    const now = Date.now();
+    let count = 0;
+    let lastShownAt = 0;
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { count?: number; lastShownAt?: number };
+        count = typeof parsed.count === 'number' ? parsed.count : 0;
+        lastShownAt = typeof parsed.lastShownAt === 'number' ? parsed.lastShownAt : 0;
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    if (count >= EMPTY_REMINDER_MAX_PER_DAY) return;
+    if (count > 0 && now - lastShownAt < EMPTY_REMINDER_GAP_MS) return;
+
+    try {
+      window.localStorage.setItem(key, JSON.stringify({ count: count + 1, lastShownAt: now }));
+    } catch {
+      // ignore storage errors
+    }
+    setEmptyReminder(target);
+  }
+
+  function handleRailToggle(target: 'apk' | 'media') {
+    const next = railSection === target ? 'all' : target;
+    setRailSection(next);
+    setCategory('All');
+    if (next === target) {
+      maybeShowEmptyReminder(target);
+    } else {
+      setEmptyReminder(null);
     }
   }
 
@@ -406,18 +472,45 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const totalApkCount = useMemo(
+    () => files.filter((f) => (f.fileType || 'apk') === 'apk').length,
+    [files]
+  );
+
+  const totalMediaCount = useMemo(
+    () => files.filter((f) => f.fileType === 'movie' || f.fileType === 'series').length,
+    [files]
+  );
+
   const categories = useMemo(() => {
-    const set = new Set<string>(['All']);
-    for (const f of files) {
-      if (f.category) set.add(f.category);
+    const out: string[] = ['All'];
+    const seen = new Set<string>(['all']);
+    const scope =
+      railSection === 'apk'
+        ? files.filter((f) => (f.fileType || 'apk') === 'apk')
+        : railSection === 'media'
+          ? files.filter((f) => f.fileType === 'movie' || f.fileType === 'series')
+          : files;
+    for (const f of scope) {
+      for (const token of splitCategoryTokens(f.category)) {
+        const lower = token.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          out.push(token);
+        }
+      }
     }
-    return Array.from(set);
-  }, [files]);
+    return out;
+  }, [files, railSection]);
 
   const filteredFiles = useMemo(() => {
     const q = search.trim().toLowerCase();
+    const activeCat = category.toLowerCase();
     return files.filter((file) => {
-      if (category !== 'All' && file.category !== category) return false;
+      if (category !== 'All') {
+        const tokens = splitCategoryTokens(file.category).map((t) => t.toLowerCase());
+        if (!tokens.includes(activeCat)) return false;
+      }
       if (!q) return true;
       return (
         file.name.toLowerCase().includes(q) ||
@@ -711,28 +804,28 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
             type="button"
             title="APKs"
             aria-label="Show APKs"
-            onClick={() => setRailSection((prev) => (prev === 'apk' ? 'all' : 'apk'))}
-            className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all shrink-0 ${
+            onClick={() => handleRailToggle('apk')}
+            className={`w-10 h-10 rounded-xl p-1 flex items-center justify-center transition-all shrink-0 ${
               railSection === 'apk'
-                ? 'bg-[#CFA35B] text-[#0B0D11] rounded-2xl'
-                : 'bg-[#141821] text-[#CFA35B] hover:bg-[#1D2432]'
+                ? 'ring-2 ring-[#CFA35B] ring-offset-2 ring-offset-[#090B0E] scale-105 bg-white/10'
+                : 'opacity-90 hover:opacity-100 hover:scale-105'
             }`}
           >
-            <Package className="w-5 h-5" />
+            <ApkAndroidIcon className="w-8 h-8 rounded-lg" />
           </button>
 
           <button
             type="button"
             title="Movies & Series"
             aria-label="Show Movies & Series"
-            onClick={() => setRailSection((prev) => (prev === 'media' ? 'all' : 'media'))}
-            className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all shrink-0 ${
+            onClick={() => handleRailToggle('media')}
+            className={`w-10 h-10 rounded-xl p-1 flex items-center justify-center transition-all shrink-0 ${
               railSection === 'media'
-                ? 'bg-[#CFA35B] text-[#0B0D11] rounded-2xl'
-                : 'bg-[#141821] text-sky-300 hover:bg-[#1D2432]'
+                ? 'ring-2 ring-[#CFA35B] ring-offset-2 ring-offset-[#090B0E] scale-105 bg-white/10'
+                : 'opacity-90 hover:opacity-100 hover:scale-105'
             }`}
           >
-            <Film className="w-5 h-5" />
+            <MoviesClapperIcon className="w-8 h-8 rounded-lg" />
           </button>
 
           {isVipUser && (
@@ -887,9 +980,62 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
           </section>
         )}
 
+        {/* Friendly Empty Section Hinglish Reminder Card */}
+        {emptyReminder && (
+          <section className="rounded-xl bg-[#141821] border border-[#CFA35B]/35 p-4 sm:p-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#CFA35B]/15 border border-[#CFA35B]/30 flex items-center justify-center shrink-0">
+                  {emptyReminder === 'apk' ? (
+                    <ApkAndroidIcon className="w-7 h-7 rounded-md" />
+                  ) : (
+                    <MoviesClapperIcon className="w-7 h-7 rounded-md" />
+                  )}
+                </div>
+                <div>
+                  <h2 className="font-display text-sm sm:text-base font-semibold text-[#F2F4F7]">
+                    Abhi yaha par kuch bhi nahi hai 😅
+                  </h2>
+                  <p className="text-xs text-[#9CA3AF] mt-1 leading-relaxed">
+                    Agar aapko kuch important chahiye ya koi pasand ki {emptyReminder === 'apk' ? 'app' : 'movie/series'} mangwani hai, toh aap directly Request kar sakte ho ji!
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEmptyReminder(null)}
+                aria-label="Close reminder"
+                className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-[#F2F4F7] hover:bg-white/5 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="mt-3.5 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const targetCat = emptyReminder === 'apk' ? 'apk' : 'movie';
+                  setEmptyReminder(null);
+                  void openRequestModal(targetCat);
+                }}
+                className="px-3.5 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors whitespace-nowrap"
+              >
+                Request Now
+              </button>
+              <button
+                type="button"
+                onClick={() => setEmptyReminder(null)}
+                className="px-3.5 py-2 rounded-lg bg-[#0B0D11] border border-white/10 text-xs font-medium text-[#CBD2DC] hover:text-[#F2F4F7] transition-colors whitespace-nowrap"
+              >
+                Later
+              </button>
+            </div>
+          </section>
+        )}
+
         {/* Personalized Greeting & Search Bar */}
-        <section className="space-y-5">
-          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+        <section className="space-y-4">
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-2.5">
             <div>
               <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#F2F4F7] tracking-tight flex flex-wrap items-center gap-2">
                 <span>Welcome back, {session.name}</span>
@@ -904,10 +1050,10 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
             </div>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-            <div className="flex items-center gap-2 flex-1 min-w-0">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <div className="flex items-center gap-1.5 flex-1 min-w-0">
               <div className="relative flex-1 min-w-0">
-                <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search className="w-3.5 h-3.5 text-[#6B7280] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="search"
                   value={search}
@@ -925,8 +1071,14 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                       }
                     }
                   }}
-                  placeholder="Search apps, movies, series..."
-                  className="w-full pl-10 pr-3 py-2.5 rounded-xl bg-[#12151C] border border-white/10 text-sm text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B] transition-colors"
+                  placeholder={
+                    railSection === 'apk'
+                      ? 'Search APKs...'
+                      : railSection === 'media'
+                        ? 'Search movies, series...'
+                        : 'Search apps, movies, series...'
+                  }
+                  className="w-full pl-9 pr-3 py-2 rounded-lg bg-[#12151C] border border-white/10 text-xs text-[#F2F4F7] placeholder:text-[#6B7280] focus:outline-none focus:border-[#CFA35B] transition-colors"
                 />
               </div>
               {isVipUser && (
@@ -938,15 +1090,15 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                   }}
                   aria-label="Add Friend"
                   title="Add Friend"
-                  className="w-11 h-10 rounded-xl bg-[#12151C] border border-white/10 hover:border-[#CFA35B]/60 text-[#CFA35B] flex items-center justify-center shrink-0 transition-colors"
+                  className="w-9 h-9 rounded-lg bg-[#12151C] border border-white/10 hover:border-[#CFA35B]/60 text-[#CFA35B] flex items-center justify-center shrink-0 transition-colors"
                 >
-                  <UserPlus className="w-4 h-4" />
+                  <UserPlus className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
 
-            {categories.length > 2 && (
-              <div className="flex items-center gap-1 p-1 rounded-xl bg-[#12151C] border border-white/8 overflow-x-auto shrink-0">
+            {categories.length > 1 && (
+              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#12151C] border border-white/8 overflow-x-auto max-w-full sm:max-w-[56%] shrink-0">
                 {categories.map((cat) => (
                   <button
                     key={cat}
@@ -960,7 +1112,7 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                         });
                       }
                     }}
-                    className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    className={`px-2.5 py-1.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                       category === cat
                         ? 'bg-[#202634] text-[#F2F4F7]'
                         : 'text-[#9CA3AF] hover:text-[#F2F4F7]'
@@ -991,17 +1143,39 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
                 />
               ))}
             </div>
-          ) : apkFiles.length === 0 && mediaFiles.length === 0 ? (
-            <div className="rounded-2xl bg-[#12151C] border border-white/8 p-12 text-center">
-              <ShieldCheck className="w-8 h-8 text-[#6B7280] mx-auto mb-3" />
-              <h3 className="text-base font-semibold text-[#F2F4F7] mb-1">
-                {search || category !== 'All' ? 'No matching files found' : 'No releases assigned yet'}
-              </h3>
-              <p className="text-sm text-[#9CA3AF]">
-                {search || category !== 'All'
-                  ? 'Try a different search term or clear your filter.'
-                  : 'When the admin grants you access to APKs or movies, they will appear right here.'}
-              </p>
+          ) : (railSection === 'apk' && apkFiles.length === 0) ||
+            (railSection === 'media' && mediaFiles.length === 0) ||
+            (railSection === 'all' && apkFiles.length === 0 && mediaFiles.length === 0) ? (
+            <div className="rounded-2xl bg-[#12151C] border border-white/8 p-10 text-center space-y-3">
+              <ShieldCheck className="w-8 h-8 text-[#6B7280] mx-auto" />
+              <div className="space-y-1">
+                <h3 className="text-base font-semibold text-[#F2F4F7]">
+                  {search || category !== 'All'
+                    ? 'No matching files found'
+                    : railSection === 'apk' && totalApkCount === 0
+                      ? 'Abhi koi APK available nahi hai'
+                      : railSection === 'media' && totalMediaCount === 0
+                        ? 'Abhi koi movie ya series available nahi hai'
+                        : 'No releases assigned yet'}
+                </h3>
+                <p className="text-xs text-[#9CA3AF] max-w-md mx-auto">
+                  {search || category !== 'All'
+                    ? 'Try a different search term or clear your filter.'
+                    : 'Agar aapko kuch chahiye toh Request button dabake seedha admin ko bata sakte ho!'}
+                </p>
+              </div>
+              {isVipUser && !search && category === 'All' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openRequestModal(railSection === 'media' ? 'movie' : 'apk')
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#CFA35B] text-[#0B0D11] text-xs font-semibold hover:bg-[#DFB772] transition-colors"
+                >
+                  <MessageSquarePlus className="w-3.5 h-3.5" />
+                  Request {railSection === 'media' ? 'Movie / Series' : 'APK / File'}
+                </button>
+              )}
             </div>
           ) : (
             <>
@@ -2005,15 +2179,17 @@ export function UserPortal({ config, session, onSessionRefresh, onLogout }: User
       {activeChatFriend && (
         <FriendChatModal
           session={session}
-          friend={activeChatFriend}
+          friend={friends.find((f) => f.id === activeChatFriend.id) || activeChatFriend}
           onClose={() => {
             setActiveChatFriend(null);
             void refreshFriends();
           }}
           onMessagesRead={() => {
-            setFriends((prev) =>
-              prev.map((f) => (f.id === activeChatFriend.id ? { ...f, unreadCount: 0 } : f))
-            );
+            setFriends((prev) => {
+              const target = prev.find((f) => f.id === activeChatFriend.id);
+              if (!target || target.unreadCount === 0) return prev;
+              return prev.map((f) => (f.id === activeChatFriend.id ? { ...f, unreadCount: 0 } : f));
+            });
           }}
         />
       )}

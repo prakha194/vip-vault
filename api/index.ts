@@ -163,6 +163,7 @@ interface UserRecord {
   realIdentity: string;
   note: string;
   greetingNote: string;
+  descriptionPublic?: boolean;
   avatarColor: string;
   avatarUrl?: string;
   avatarHtml?: string;
@@ -1783,6 +1784,7 @@ function serializeUserForAdmin(user: UserRecord, activeSessions: SessionRecord[]
     realIdentity: user.realIdentity,
     note: user.note,
     greetingNote: user.greetingNote,
+    descriptionPublic: user.descriptionPublic !== false,
     avatarColor: user.avatarColor,
     avatarUrl: user.avatarUrl || '',
     avatarHtml: user.avatarHtml || '',
@@ -2154,6 +2156,7 @@ app.get(
           avatarFrameHtml: user.avatarFrameHtml || '',
           savedAvatars: Array.isArray(user.savedAvatars) ? user.savedAvatars : [],
           greetingNote: user.greetingNote,
+          descriptionPublic: user.descriptionPublic !== false,
           sessionStartedAt: session.createdAt,
           sessionExpiresAt: session.expiresAt,
           reminderDue,
@@ -2700,6 +2703,9 @@ app.put(
     if (user) {
       user.name = name;
       if (greetingNote.length <= 160) user.greetingNote = greetingNote;
+      if (typeof req.body?.descriptionPublic === 'boolean') {
+        user.descriptionPublic = req.body.descriptionPublic;
+      }
       if (/^#[0-9a-fA-F]{6}$/.test(avatarColor)) user.avatarColor = avatarColor;
       if (typeof req.body?.avatarUrl === 'string') {
         const nextAvatarUrl = req.body.avatarUrl.trim();
@@ -2737,6 +2743,7 @@ app.put(
         ok: true,
         name: user.name,
         greetingNote: user.greetingNote,
+        descriptionPublic: user.descriptionPublic !== false,
         avatarColor: user.avatarColor,
         avatarUrl: user.avatarUrl || '',
         avatarHtml: user.avatarHtml || '',
@@ -4644,6 +4651,7 @@ app.get(
           avatarHtml: fu.avatarHtml || '',
           avatarFrameHtml: fu.avatarFrameHtml || '',
           avatarColor: fu.avatarColor || '#CFA35B',
+          description: fu.descriptionPublic !== false ? fu.greetingNote || '' : '',
           isOnline: computeIsUserOnline(fu),
           unreadCount,
           lastMessageAt,
@@ -4698,6 +4706,7 @@ app.get(
           avatarHtml: u.avatarHtml || '',
           avatarFrameHtml: u.avatarFrameHtml || '',
           avatarColor: u.avatarColor || '#CFA35B',
+          description: u.descriptionPublic !== false ? u.greetingNote || '' : '',
           relation,
           ...(rel ? { friendshipId: rel.id } : {}),
         };

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent, TouchEvent } from 'react';
 import {
+  Check,
+  Copy,
   CornerUpLeft,
   Image as ImageIcon,
   Lock,
@@ -30,6 +32,12 @@ function formatMsgTime(iso: string): string {
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+function getMessagesSignature(list: DirectMessageItem[]): string {
+  return list
+    .map((m) => `${m.id}:${m.readAt || ''}:${JSON.stringify(m.reactions || {})}`)
+    .join('|');
+}
+
 interface FriendChatModalProps {
   session: SessionInfo;
   friend: FriendSummary;
@@ -50,6 +58,8 @@ export function FriendChatModal({ session, friend, onClose, onMessagesRead }: Fr
   const [activeEmojiMsgId, setActiveEmojiMsgId] = useState<string | null>(null);
   const [showMoreEmojis, setShowMoreEmojis] = useState(false);
   const [lightboxImg, setLightboxImg] = useState('');
+  const [profileCardOpen, setProfileCardOpen] = useState(false);
+  const [copiedFriendId, setCopiedFriendId] = useState(false);
 
   // Swipe-to-reply state
   const [swipeId, setSwipeId] = useState<string | null>(null);
@@ -59,28 +69,38 @@ export function FriendChatModal({ session, friend, onClose, onMessagesRead }: Fr
   const endRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const initialScrollDoneRef = useRef(false);
+  const lastSigRef = useRef('');
+  const onMessagesReadRef = useRef(onMessagesRead);
+
+  useEffect(() => {
+    onMessagesReadRef.current = onMessagesRead;
+  }, [onMessagesRead]);
 
   const loadMessages = useCallback(async (silent = false) => {
     try {
       const res = await api.getDirectMessages(friend.id);
-      setMessages((prev) => {
-        if (prev.length !== res.messages.length || !silent) {
-          return res.messages;
-        }
-        // Always refresh reactions/read status smoothly
-        return res.messages;
-      });
+      const nextSig = getMessagesSignature(res.messages);
+      if (!silent || nextSig !== lastSigRef.current) {
+        lastSigRef.current = nextSig;
+        setMessages(res.messages);
+      }
       setError('');
-      if (!silent) onMessagesRead?.();
+      const hasUnreadIncoming = res.messages.some(
+        (m) => m.recipientId === session.userId && !m.readAt
+      );
+      if (!silent || hasUnreadIncoming) {
+        onMessagesReadRef.current?.();
+      }
     } catch (err) {
       if (!silent) setError(err instanceof Error ? err.message : 'Could not load chat.');
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [friend.id, onMessagesRead]);
+  }, [friend.id, session.userId]);
 
   useEffect(() => {
     initialScrollDoneRef.current = false;
+    lastSigRef.current = '';
     setLoading(true);
     void loadMessages(false);
     const timer = window.setInterval(() => {
@@ -192,7 +212,12 @@ export function FriendChatModal({ session, friend, onClose, onMessagesRead }: Fr
       <div className="w-full sm:max-w-lg h-full sm:h-[82vh] bg-[#0F1218] sm:border border-white/12 sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-4 py-3 bg-[#12151C] border-b border-white/8 flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => setProfileCardOpen(true)}
+            aria-label={`View ${friend.name}'s profile`}
+            className="flex items-center gap-3 min-w-0 text-left rounded-xl p-1 -m-1 hover:bg-white/5 transition-colors flex-1"
+          >
             <div className="relative shrink-0">
               <AvatarDisplay
                 src={friend.avatarUrl}
@@ -220,11 +245,11 @@ export function FriendChatModal({ session, friend, onClose, onMessagesRead }: Fr
                 <span aria-hidden="true">·</span>
                 <span className="inline-flex items-center gap-0.5 text-emerald-300/90">
                   <Lock className="w-2.5 h-2.5" />
-                  Encrypted
+                  Tap for info
                 </span>
               </div>
             </div>
-          </div>
+          </button>
           <button
             type="button"
             onClick={onClose}
@@ -553,6 +578,92 @@ export function FriendChatModal({ session, friend, onClose, onMessagesRead }: Fr
             alt="Full photo"
             className="max-w-full max-h-[90vh] rounded-xl object-contain"
           />
+        </div>
+      )}
+
+      {/* Friend Profile Card Modal */}
+      {profileCardOpen && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${friend.name}'s profile`}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setProfileCardOpen(false);
+          }}
+        >
+          <div className="w-full max-w-xs rounded-2xl bg-[#141821] border border-white/12 shadow-2xl overflow-hidden">
+            <div className="relative h-16 bg-gradient-to-r from-[#1F2633] via-[#262018] to-[#1A1F2B]">
+              <button
+                type="button"
+                onClick={() => setProfileCardOpen(false)}
+                aria-label="Close profile card"
+                className="absolute top-2.5 right-2.5 p-1.5 rounded-full bg-black/50 text-[#E5E7EB] hover:bg-black/75"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="px-5 pb-5 -mt-10 flex flex-col items-center text-center space-y-3">
+              <div className="relative">
+                <AvatarDisplay
+                  src={friend.avatarUrl}
+                  html={friend.avatarHtml}
+                  frameHtml={friend.avatarFrameHtml}
+                  name={friend.name}
+                  color={friend.avatarColor}
+                  className="w-20 h-20 ring-4 ring-[#141821]"
+                  textClassName="text-xl"
+                  roundedClass="rounded-2xl"
+                />
+                <span
+                  className={`w-4 h-4 rounded-full border-[3px] border-[#141821] absolute -bottom-0.5 -right-0.5 ${
+                    friend.isOnline ? 'bg-emerald-400' : 'bg-[#4B5563]'
+                  }`}
+                />
+              </div>
+
+              <div className="space-y-1 min-w-0 w-full">
+                <h3 className="font-display text-lg font-semibold text-[#F2F4F7] flex items-center justify-center gap-1.5">
+                  <span className="truncate">{friend.name}</span>
+                  <VerifiedBadge className="w-4 h-4" />
+                </h3>
+                <div className="text-[11px] font-medium text-[#9CA3AF]">
+                  {friend.isOnline ? (
+                    <span className="text-emerald-400">● Online now</span>
+                  ) : (
+                    <span>Offline</span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(`@${friend.username}`);
+                    setCopiedFriendId(true);
+                    setTimeout(() => setCopiedFriendId(false), 1800);
+                  }}
+                  className="mt-1 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0B0D11] border border-white/10 hover:border-[#CFA35B]/50 text-xs font-mono text-[#CFA35B] transition-colors"
+                >
+                  <span>@{friend.username}</span>
+                  {copiedFriendId ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-300" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 text-[#9CA3AF]" />
+                  )}
+                </button>
+              </div>
+
+              <div className="w-full rounded-xl bg-[#0B0D11] border border-white/8 p-3 text-left space-y-1">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#6B7280]">
+                  Description
+                </div>
+                <p className="text-xs text-[#CBD2DC] leading-relaxed break-words">
+                  {friend.description?.trim() ? friend.description : (
+                    <span className="text-[#6B7280] italic">No public description</span>
+                  )}
+                </p>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -3756,14 +3756,14 @@ Example: click "Gold Spin Ring", "RGB Neon Glow", or "Pulse VIP Aura" above!`
 
               <div>
                 <label className="block text-xs font-medium text-[#CBD2DC] mb-1.5">
-                  Personalized Greeting <span className="text-[#6B7280]">(optional)</span>
+                  Description <span className="text-[#6B7280]">(optional)</span>
                 </label>
                 <input
                   type="text"
                   maxLength={160}
                   value={uGreeting}
                   onChange={(e) => setUGreeting(e.target.value)}
-                  placeholder="Shown under welcome heading"
+                  placeholder="Short bio or note (user can set Public/Private)"
                   className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/10 text-sm text-[#F2F4F7] focus:outline-none focus:border-[#CFA35B]"
                 />
               </div>
